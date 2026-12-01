@@ -233,9 +233,11 @@ def test_ask_end_to_end(conn, monkeypatch):
     # The watched list was sent so the model can skip it.
     assert "Pauline at the Beach (2000)" in calls[0]["contents"][0]["parts"][0]["text"]
 
+    assert set(result["timing"]) == {"model", "tmdb"} and not result.get("cached")
+
     # Same prompt again (normalised): served from cache, no second LLM call.
     again = ask(conn, settings, "a nouvelle   vague film", tmdb=make_tmdb(), client=client)
-    assert again["items"] == result["items"] and len(calls) == 1
+    assert again["items"] == result["items"] and len(calls) == 1 and again["cached"] is True
 
 
 def test_ask_reports_llm_failure_without_caching(conn):

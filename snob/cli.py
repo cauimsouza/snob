@@ -260,6 +260,10 @@ def cmd_ask(conn, settings, args):
     if result["error"]:
         sys.exit(result["error"])
     print(f"Understood as: {result['summary']}  [answered by {result['model']}]")
+    if result.get("cached"):
+        print("(from the 24-hour cache; add --fresh to ask again)")
+    elif result.get("timing"):
+        print(f"Took {result['timing']['model']}s for the model, {result['timing']['tmdb']}s for TMDB")
     for n, it in enumerate(result["items"], 1):
         print(f"{n:2}. {it['title']} ({it['year']}) — {it['director']}")
         if it["reason"]:

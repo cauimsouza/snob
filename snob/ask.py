@@ -11,11 +11,13 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from .db import feedback_ids, load_ratings
-from .enrich import ensure_movie, upsert_basic
+from .enrich import upsert_basic, upsert_details
 from .letterboxd_csv import normalize_title
 from .llm import LLMError, call_from_settings
 from .scoring import Weights, load_movies, score_candidates
@@ -23,7 +25,8 @@ from .tmdb import TMDB, TMDBError
 
 log = logging.getLogger(__name__)
 
-MAX_TITLES = 25
+MAX_TITLES = 15
+PARALLEL = 8          # concurrent TMDB requests
 MAX_DETAILED = 40      # films we fetch full details for (director/country/cast) before ranking
 RESULTS = 12
 CACHE_HOURS = 24
@@ -31,8 +34,8 @@ CACHE_HOURS = 24
 SYSTEM = """You are a film expert helping one person find films to watch. Turn their request into \
 a search plan:
 
-1. "titles": up to 25 real, existing films that genuinely satisfy the request, best fits first, with \
-the release year and a one-sentence reason (under 25 words) saying how the film fits the request. \
+1. "titles": up to 15 real, existing films that genuinely satisfy the request, best fits first, with \
+the release year and a one-sentence reason (under 15 words) saying how the film fits the request. \
 Skip films listed as already watched. Prefer well-regarded films unless the request says otherwise. \
 Never invent films.
 2. "filters": TMDB discover filters that capture the request, to find more matches:
@@ -194,12 +197,17 @@ def gather(tmdb: TMDB, conn: sqlite3.Connection, plan: dict) -> dict[int, Candid
     genre_names = tmdb.genres()
     cands: dict[int, Candidate] = {}
     titles = plan["titles"]
-    for i, t in enumerate(titles):
+
+    def resolve(t: dict) -> dict | None:
         try:
-            hit = resolve_title(tmdb, t["title"], t["year"])
+            return resolve_title(tmdb, t["title"], t["year"])
         except TMDBError as e:
             log.info("resolve %r: %s", t["title"], e)
-            continue
+            return None
+
+    with ThreadPoolExecutor(PARALLEL) as pool:  # network in parallel, database writes below on this thread
+        hits = list(pool.map(resolve, titles))
+    for i, (t, hit) in enumerate(zip(titles, hits)):
         if not hit or hit.get("adult"):
             continue
         upsert_basic(conn, hit, genre_names)
@@ -231,6 +239,29 @@ def gather(tmdb: TMDB, conn: sqlite3.Connection, plan: dict) -> dict[int, Candid
     return cands
 
 
+def fetch_details(conn: sqlite3.Connection, tmdb: TMDB, ids: list[int]) -> None:
+    """Full details (director, country, cast) for films that lack them, fetched in parallel."""
+    known = {r[0] for r in conn.execute(
+        f"SELECT tmdb_id FROM movies WHERE detailed=1 AND countries IS NOT NULL AND tmdb_id IN ({','.join('?' * len(ids))})",
+        ids,
+    )} if ids else set()
+    missing = [i for i in ids if i not in known]
+
+    def fetch(tmdb_id: int) -> dict | None:
+        try:
+            return tmdb.movie(tmdb_id)
+        except TMDBError as e:
+            log.info("details for %s: %s", tmdb_id, e)
+            return None
+
+    with ThreadPoolExecutor(PARALLEL) as pool:
+        details = list(pool.map(fetch, missing))
+    for d in details:
+        if d:
+            upsert_details(conn, d)
+    conn.commit()
+
+
 def ask(
     conn: sqlite3.Connection,
     settings,
@@ -248,7 +279,7 @@ def ask(
             "SELECT payload FROM ask_cache WHERE key=? AND created_at > datetime('now', ?)", (key, f"-{CACHE_HOURS} hours")
         ).fetchone()
         if row:
-            return json.loads(row[0])
+            return {**json.loads(row[0]), "cached": True}
 
     ratings = load_ratings(conn)
     watched_movies = load_movies(conn, set(ratings))
@@ -257,6 +288,7 @@ def ask(
               "model": settings.rerank_model.split(",")[0],
               "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     meta: dict = {}
+    started = time.monotonic()
     try:
         plan = plan_query(settings, prompt, watched_titles, client=client, meta=meta)
         result["model"] = meta.get("model", result["model"])
@@ -265,12 +297,14 @@ def ask(
         result["error"] = str(e) if isinstance(e, LLMError) else f"{type(e).__name__}: {e}"
         return result
     result["summary"] = plan["summary"]
+    t_plan = time.monotonic() - started
+    t_tmdb = time.monotonic()
 
     cands = gather(tmdb, conn, plan)
     excluded = set(ratings) | feedback_ids(conn, "not_interested")
     order = sorted((c for c in cands.values() if c.tmdb_id not in excluded), key=lambda c: -c.relevance)[:MAX_DETAILED]
-    for c in order:
-        ensure_movie(conn, tmdb, c.tmdb_id)
+    fetch_details(conn, tmdb, [c.tmdb_id for c in order])
+    result["timing"] = {"model": round(t_plan, 1), "tmdb": round(time.monotonic() - t_tmdb, 1)}
 
     weights = Weights.from_json(settings.weights_json)
     taste = {s.tmdb_id: s for s in score_candidates(

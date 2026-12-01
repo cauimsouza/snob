@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 import time
 
 import httpx
@@ -31,7 +32,7 @@ class TMDB:
         read_token: str | None = None,
         *,
         client: httpx.Client | None = None,
-        min_interval: float = 0.05,  # ~20 req/s, well under TMDB's limit
+        min_interval: float = 0.03,  # ~33 req/s, under TMDB's limit (~50/s)
         max_retries: int = 5,
     ):
         if not (api_key or read_token or client):
@@ -45,33 +46,40 @@ class TMDB:
         self.min_interval = min_interval
         self.max_retries = max_retries
         self._last = 0.0
+        # Safe to share between threads: the rate limit and the SQLite cache are guarded by this lock,
+        # while the HTTP requests themselves run concurrently.
+        self._lock = threading.Lock()
         self.requests_made = 0
 
     # -- low level -----------------------------------------------------------------
 
     def _throttle(self) -> None:
-        wait = self._last + self.min_interval - time.monotonic()
-        if wait > 0:
-            time.sleep(wait)
-        self._last = time.monotonic()
+        with self._lock:
+            now = time.monotonic()
+            slot = max(now, self._last + self.min_interval)
+            self._last = slot
+        if slot > now:
+            time.sleep(slot - now)
 
     def get(self, path: str, params: dict | None = None, *, ttl: float | None = None) -> dict:
         """GET a TMDB endpoint. With `ttl` (seconds), responses are cached in SQLite."""
         params = {k: v for k, v in (params or {}).items() if v is not None}
         key = path + "?" + "&".join(f"{k}={params[k]}" for k in sorted(params))
         if ttl is not None and self.conn is not None:
-            row = self.conn.execute("SELECT payload, fetched_at FROM tmdb_cache WHERE key=?", (key,)).fetchone()
+            with self._lock:
+                row = self.conn.execute("SELECT payload, fetched_at FROM tmdb_cache WHERE key=?", (key,)).fetchone()
             if row and time.time() - row["fetched_at"] < ttl:
                 return json.loads(row["payload"])
 
         data = self._request(path, params)
 
         if ttl is not None and self.conn is not None:
-            self.conn.execute(
-                "INSERT OR REPLACE INTO tmdb_cache(key, payload, fetched_at) VALUES (?, ?, ?)",
-                (key, json.dumps(data), time.time()),
-            )
-            self.conn.commit()
+            with self._lock:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO tmdb_cache(key, payload, fetched_at) VALUES (?, ?, ?)",
+                    (key, json.dumps(data), time.time()),
+                )
+                self.conn.commit()
         return data
 
     def _request(self, path: str, params: dict) -> dict:
