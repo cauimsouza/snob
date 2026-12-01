@@ -1,0 +1,18 @@
+<div class="actions">
+  <form hx-post="{{ root }}/feedback/{{ tmdb_id }}" hx-target="closest li" hx-swap="innerHTML">
+    <input type="hidden" name="kind" value="want_to_watch">
+    <button>Want to watch</button>
+  </form>
+  <form class="seen" hx-post="{{ root }}/feedback/{{ tmdb_id }}" hx-target="closest li" hx-swap="innerHTML">
+    <input type="hidden" name="kind" value="seen">
+    <select name="rating" aria-label="Your rating (optional)">
+      <option value="">rating…</option>
+      {% for r in rating_choices|reverse %}<option value="{{ r }}">★ {{ r }}</option>{% endfor %}
+    </select>
+    <button>Seen it</button>
+  </form>
+  <form hx-post="{{ root }}/feedback/{{ tmdb_id }}" hx-target="closest li" hx-swap="innerHTML">
+    <input type="hidden" name="kind" value="not_interested">
+    <button class="quiet">Not interested</button>
+  </form>
+</div>

@@ -1,0 +1,140 @@
+"""Small TMDB v3 client: throttled, retries on 429/5xx, caches list/search responses in SQLite.
+
+Movie details are not cached raw (too big); they are parsed into the `movies` table,
+which acts as their cache (see enrich.py).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import time
+
+import httpx
+
+log = logging.getLogger(__name__)
+
+BASE_URL = "https://api.themoviedb.org/3"
+DAY = 86400
+
+
+class TMDBError(RuntimeError):
+    pass
+
+
+class TMDB:
+    def __init__(
+        self,
+        conn: sqlite3.Connection | None = None,
+        api_key: str | None = None,
+        read_token: str | None = None,
+        *,
+        client: httpx.Client | None = None,
+        min_interval: float = 0.05,  # ~20 req/s, well under TMDB's limit
+        max_retries: int = 5,
+    ):
+        if not (api_key or read_token or client):
+            raise TMDBError("Set TMDB_API_KEY or TMDB_READ_TOKEN")
+        headers = {"Accept": "application/json"}
+        if read_token:
+            headers["Authorization"] = f"Bearer {read_token}"
+        self._params = {"api_key": api_key} if (api_key and not read_token) else {}
+        self.http = client or httpx.Client(base_url=BASE_URL, headers=headers, timeout=20)
+        self.conn = conn
+        self.min_interval = min_interval
+        self.max_retries = max_retries
+        self._last = 0.0
+        self.requests_made = 0
+
+    # -- low level -----------------------------------------------------------------
+
+    def _throttle(self) -> None:
+        wait = self._last + self.min_interval - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self._last = time.monotonic()
+
+    def get(self, path: str, params: dict | None = None, *, ttl: float | None = None) -> dict:
+        """GET a TMDB endpoint. With `ttl` (seconds), responses are cached in SQLite."""
+        params = {k: v for k, v in (params or {}).items() if v is not None}
+        key = path + "?" + "&".join(f"{k}={params[k]}" for k in sorted(params))
+        if ttl is not None and self.conn is not None:
+            row = self.conn.execute("SELECT payload, fetched_at FROM tmdb_cache WHERE key=?", (key,)).fetchone()
+            if row and time.time() - row["fetched_at"] < ttl:
+                return json.loads(row["payload"])
+
+        data = self._request(path, params)
+
+        if ttl is not None and self.conn is not None:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO tmdb_cache(key, payload, fetched_at) VALUES (?, ?, ?)",
+                (key, json.dumps(data), time.time()),
+            )
+            self.conn.commit()
+        return data
+
+    def _request(self, path: str, params: dict) -> dict:
+        for attempt in range(self.max_retries + 1):
+            self._throttle()
+            self.requests_made += 1
+            try:
+                resp = self.http.get(path, params={**self._params, **params})
+            except httpx.TransportError as e:
+                if attempt == self.max_retries:
+                    raise TMDBError(f"{path}: {e}") from e
+                time.sleep(2**attempt)
+                continue
+            if resp.status_code == 429 or resp.status_code >= 500:
+                if attempt == self.max_retries:
+                    break
+                delay = float(resp.headers.get("Retry-After", 2**attempt))
+                log.warning("TMDB %s on %s; retrying in %.0fs", resp.status_code, path, delay)
+                time.sleep(delay)
+                continue
+            if resp.status_code == 404:
+                raise TMDBError(f"{path}: not found")
+            if resp.status_code >= 400:
+                raise TMDBError(f"{path}: HTTP {resp.status_code} {resp.text[:200]}")
+            return resp.json()
+        raise TMDBError(f"{path}: gave up after {self.max_retries} retries")
+
+    # -- endpoints -----------------------------------------------------------------
+
+    def search_movie(self, query: str, *, primary_release_year: int | None = None, year: int | None = None) -> list[dict]:
+        data = self.get(
+            "/search/movie",
+            {"query": query, "primary_release_year": primary_release_year, "year": year, "include_adult": "false"},
+            ttl=30 * DAY,
+        )
+        return data.get("results", [])
+
+    def movie(self, tmdb_id: int) -> dict:
+        return self.get(f"/movie/{tmdb_id}", {"append_to_response": "credits,keywords"})
+
+    def recommendations(self, tmdb_id: int, page: int = 1) -> dict:
+        return self.get(f"/movie/{tmdb_id}/recommendations", {"page": page}, ttl=30 * DAY)
+
+    def top_rated(self, page: int = 1) -> dict:
+        return self.get("/movie/top_rated", {"page": page}, ttl=7 * DAY)
+
+    def popular(self, page: int = 1) -> dict:
+        return self.get("/movie/popular", {"page": page}, ttl=DAY)
+
+    def search_keyword(self, query: str) -> list[dict]:
+        return self.get("/search/keyword", {"query": query}, ttl=30 * DAY).get("results", [])
+
+    def discover(self, params: dict, page: int = 1) -> dict:
+        return self.get("/discover/movie", {**params, "page": page, "include_adult": "false"}, ttl=7 * DAY)
+
+    def genres(self) -> dict[int, str]:
+        data = self.get("/genre/movie/list", ttl=30 * DAY)
+        return {g["id"]: g["name"] for g in data.get("genres", [])}
+
+    def watch_providers(self, tmdb_id: int, region: str) -> dict:
+        data = self.get(f"/movie/{tmdb_id}/watch/providers", ttl=DAY)
+        return data.get("results", {}).get(region, {})
+
+
+def make_tmdb(conn: sqlite3.Connection, settings) -> TMDB:
+    return TMDB(conn, api_key=settings.tmdb_api_key, read_token=settings.tmdb_read_token)

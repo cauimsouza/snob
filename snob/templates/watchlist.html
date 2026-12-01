@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Watchlist · snob{% endblock %}
+{% block main %}
+<h1>Watchlist</h1>
+<ul class="cards">
+  {% for m in movies %}
+    {% with s = statuses[m.tmdb_id] %}{% include "_card.html" %}{% endwith %}
+  {% else %}
+  <li class="empty">Nothing here yet. Use “Want to watch” on a recommendation or a <a href="{{ root }}/search">search</a> result.</li>
+  {% endfor %}
+</ul>
+{% endblock %}

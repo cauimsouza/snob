@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.env
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+backup.env
+*.db.before-put-*
+snob-restore-*.db
+snob-export.db

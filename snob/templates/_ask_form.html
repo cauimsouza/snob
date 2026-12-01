@@ -1,0 +1,12 @@
+<form class="ask" action="{{ root }}/ask" method="get"
+      hx-get="{{ root }}/ask" hx-target="#ask-results" hx-push-url="true" hx-indicator="#ask-results"
+      hx-disabled-elt="find button">
+  <input type="search" name="q" value="{{ q or '' }}" autocomplete="off" maxlength="300"
+         placeholder="Ask for something… “a nouvelle vague film”, “well rated whodunnit”"
+         {{ "disabled" if not llm_ready }}>
+  <button {{ "disabled" if not llm_ready }}>Ask</button>
+</form>
+{% if not llm_ready %}<p class="meta">Set GEMINI_API_KEY (free) or ANTHROPIC_API_KEY to ask in your own words.</p>{% endif %}
+<div id="ask-results">
+  {% if result or error %}{% include "_ask_results.html" %}{% else %}<p class="working">Thinking… this can take 10–30 seconds.</p>{% endif %}
+</div>

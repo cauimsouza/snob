@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}{{ m.title }} · snob{% endblock %}
+{% block main %}
+<article class="film">
+  {% if m.poster_path %}<img class="poster big" src="https://image.tmdb.org/t/p/w342{{ m.poster_path }}" alt="">
+  {% else %}<div class="poster big none"></div>{% endif %}
+  <div class="body">
+    <h1>{{ m.title }} <span class="year">{{ m.year or "" }}</span></h1>
+    {% if m.original_title and m.original_title != m.title %}<p class="facts">{{ m.original_title }}</p>{% endif %}
+    {% include "_meta.html" %}
+    {% with compact = False %}{% include "_rate.html" %}{% endwith %}
+    <p class="overview">{{ m.overview }}</p>
+    {% if m.cast %}<p class="facts">With {{ m.cast[:6] | join(", ") }}</p>{% endif %}
+    <p class="facts">
+      {% if m.vote_average %}TMDB {{ "%.1f" | format(m.vote_average) }} ({{ "{:,}".format(m.vote_count or 0) }} votes) · {% endif %}
+      <a href="https://www.themoviedb.org/movie/{{ m.tmdb_id }}" rel="noopener">View on TMDB</a>
+    </p>
+  </div>
+</article>
+{% endblock %}

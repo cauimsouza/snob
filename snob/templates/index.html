@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block main %}
+<section class="intro">
+  <p class="stats"><a href="{{ root }}/films">{{ stats.films }} films watched</a> · <a href="{{ root }}/watchlist">{{ stats.watchlist }} on your watchlist</a> · <a href="{{ root }}/search">log a film</a></p>
+</section>
+{% include "_ask_form.html" %}
+{% include "_recs.html" %}
+{% endblock %}

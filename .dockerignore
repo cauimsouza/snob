@@ -1,0 +1,29 @@
+# Only pyproject.toml, README.md and snob/ are copied into the image (see Dockerfile).
+
+# Settings and secrets: passed at runtime with --env-file instead
+.env
+.env.*
+backup.env
+
+# Local databases and backups: the real database lives in the snob-data volume
+data
+*.db
+*.db.*
+
+# Version control, editors, caches, virtual environments
+.git
+.gitignore
+.vscode
+.devcontainer
+__pycache__
+*.py[cod]
+.venv
+.pytest_cache
+
+# Not needed to run the app
+tests
+deploy
+Dockerfile
+.dockerignore
+*.sh
+backup.env.example

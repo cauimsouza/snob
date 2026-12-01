@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}My films · snob{% endblock %}
+{% block main %}
+<div class="recs-head">
+  <h1>My films</h1>
+  <a class="button" href="{{ root }}/search">+ Log a film</a>
+</div>
+<p class="meta">
+  {{ summary.count }} watched · {{ summary.rated }} rated · sort by
+  {% for so in sorts %}<a class="{{ 'current' if so == sort }}" href="?sort={{ so }}">{{ so }}</a>{{ ", " if not loop.last }}{% endfor %}
+</p>
+<ul class="cards">
+  {% for m in films %}
+    {% with s = {"tmdb_id": m.tmdb_id, "watched": True, "rating": m.my_rating, "watched_date": m.my_watched_date,
+                 "on_watchlist": False, "not_interested": False} %}{% include "_card.html" %}{% endwith %}
+  {% else %}
+  <li class="empty">No films yet. <a href="{{ root }}/search">Log your first one</a>.</li>
+  {% endfor %}
+</ul>
+{% endblock %}

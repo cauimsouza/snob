@@ -1,0 +1,21 @@
+{# One film, in the same card layout as "For you". Expects `m` (movie), `s` (FilmStatus);
+   optional `lazy_meta` (fetch director/country after render, for search results). #}
+<li class="card">
+  {% if m.poster_path %}
+    <img class="poster" src="https://image.tmdb.org/t/p/w342{{ m.poster_path }}" alt="" loading="lazy">
+  {% else %}<div class="poster none"></div>{% endif %}
+  <div class="body">
+    <h2><a href="{{ root }}/film/{{ m.tmdb_id }}">{{ m.title }}</a> <span class="year">{{ m.year or "" }}</span></h2>
+    {% if lazy_meta %}
+      <p class="facts" hx-get="{{ root }}/film/{{ m.tmdb_id }}/meta" hx-trigger="load" hx-swap="outerHTML">&nbsp;</p>
+    {% else %}
+      {% include "_meta.html" %}
+    {% endif %}
+    {% if m.reason %}<p class="reason">{{ m.reason }}</p>{% endif %}
+    {% if m.taste %}<p class="facts taste">For you: {{ m.taste }}</p>{% endif %}
+    {% if m.overview %}
+    <details class="more"><summary>Plot</summary><p>{{ m.overview }}</p></details>
+    {% endif %}
+    {% with compact = True %}{% include "_rate.html" %}{% endwith %}
+  </div>
+</li>

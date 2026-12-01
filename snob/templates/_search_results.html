@@ -1,0 +1,9 @@
+{% if error %}<p class="warn">{{ error }}</p>{% endif %}
+{% if q and not results and not error %}<p class="empty">No films found for “{{ q }}”.</p>{% endif %}
+<ul class="cards">
+  {% for r in results %}
+    {% with m = known.get(r.id) or {"tmdb_id": r.id, "title": r.title, "year": r.year, "poster_path": r.poster_path,
+                                    "overview": r.overview},
+            lazy_meta = r.id not in known, s = statuses[r.id] %}{% include "_card.html" %}{% endwith %}
+  {% endfor %}
+</ul>

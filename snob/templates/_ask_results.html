@@ -1,0 +1,19 @@
+<p class="working">Thinking… this can take 10–30 seconds.</p>
+{% if error %}<p class="warn">{{ error }}</p>{% endif %}
+{% if result and items %}
+<section class="ask-results">
+  <div class="recs-head">
+    <h2 class="ask-title">“{{ result.prompt }}”</h2>
+    <a class="link" href="{{ root }}/">Clear</a>
+  </div>
+  <p class="meta">
+    {% if result.summary %}{{ result.summary }} · {% endif %}{{ items | length }} films you haven't seen
+    · ranked for your taste · {{ result.model }}
+  </p>
+  <ul class="cards">
+    {% for it in items %}
+      {% with m = it, s = statuses[it.tmdb_id] %}{% include "_card.html" %}{% endwith %}
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}

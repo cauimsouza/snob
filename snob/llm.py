@@ -1,0 +1,217 @@
+"""One way to ask an LLM for JSON, whichever provider is configured.
+
+Providers: 'gemini' (Google AI Studio key, free tier), 'anthropic' (Claude), 'ollama' (local).
+Every call sends a system prompt, a user prompt and a JSON schema, and returns the parsed JSON.
+Switch provider with SNOB_LLM_PROVIDER; nothing else in the app needs to change.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+
+import httpx
+
+log = logging.getLogger(__name__)
+
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+# Claude models that accept the server-side refusal fallback (Haiku 5.5, for one, does not).
+SERVER_FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"}
+
+
+class LLMError(RuntimeError):
+    """A failure worth showing to the user as-is (quota, refusal, missing model…)."""
+
+
+def complete_json(
+    provider: str,
+    model: str,
+    system: str,
+    prompt: str,
+    schema: dict,
+    *,
+    effort: str = "low",
+    api_key: str | None = None,
+    ollama_host: str = "http://localhost:11434",
+    client=None,
+    meta: dict | None = None,
+) -> object:
+    """`model` may be a comma-separated fallback chain (Gemini). `meta["model"]` gets the model that answered."""
+    meta = meta if meta is not None else {}
+    meta["model"] = model.split(",")[0].strip()
+    if provider == "gemini":
+        text = _gemini_with_fallback(system, prompt, schema, models=model, api_key=api_key, client=client, meta=meta)
+    elif provider == "anthropic":
+        text = _anthropic(system, prompt, schema, model=model, effort=effort, client=client)
+    elif provider == "ollama":
+        text = _ollama(system, prompt, schema, model=model, host=ollama_host, client=client)
+    else:
+        raise LLMError(f"unknown LLM provider {provider!r}")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        raise LLMError(f"model returned invalid JSON: {e}") from e
+
+
+# -- Gemini ---------------------------------------------------------------------------------
+
+def gemini_schema(schema: dict) -> dict:
+    """JSON Schema -> Gemini's schema dialect (OpenAPI-style upper-case types, no additionalProperties)."""
+    out: dict = {}
+    for key, value in schema.items():
+        if key == "type":
+            out["type"] = value.upper()
+        elif key == "properties":
+            out["properties"] = {k: gemini_schema(v) for k, v in value.items()}
+            out["propertyOrdering"] = list(value)
+        elif key == "items":
+            out["items"] = gemini_schema(value)
+        elif key in ("required", "description", "enum"):
+            out[key] = value
+    return out
+
+
+class _Retryable(LLMError):
+    """Overloaded / rate-limited: worth retrying or trying another model."""
+
+
+def _gemini_with_fallback(system, prompt, schema, *, models: str, api_key, client, meta: dict) -> str:
+    """Free-tier Gemini models are often briefly overloaded (503) or rate limited (429): retry an
+    overloaded model once, move on after a timeout, and give up after GEMINI_DEADLINE seconds overall."""
+    chain = [m.strip() for m in models.split(",") if m.strip()]
+    started = time.monotonic()
+    last: LLMError | None = None
+    for model in chain:
+        for attempt in range(2):
+            left = GEMINI_DEADLINE - (time.monotonic() - started)
+            if left < 5:
+                break
+            try:
+                text = _gemini(system, prompt, schema, model=model, api_key=api_key, client=client,
+                               timeout=min(GEMINI_ATTEMPT_TIMEOUT, left))
+                meta["model"] = model
+                return text
+            except _Retryable as e:
+                last = e
+                log.warning("Gemini %s: %s", model, e)
+                if "timed out" in str(e) or attempt == 1:
+                    break  # a slow model is unlikely to be faster on a second try
+                time.sleep(RETRY_DELAY)
+    if isinstance(last, _Retryable) and "rate limit" in str(last):
+        raise LLMError("Gemini's free-tier rate limit was reached. Try again in a minute.")
+    raise LLMError("Gemini's free tier is overloaded right now (every fallback model was busy). Try again shortly.")
+
+
+GEMINI_DEADLINE = 60.0
+GEMINI_ATTEMPT_TIMEOUT = 30.0
+RETRY_DELAY = 2.0
+
+
+def _gemini(system: str, prompt: str, schema: dict, *, model: str, api_key: str | None, client,
+            timeout: float = GEMINI_ATTEMPT_TIMEOUT) -> str:
+    if not api_key:
+        raise LLMError("GEMINI_API_KEY is not set")
+    client = client or httpx.Client()
+    try:
+        resp = client.post(
+            f"{GEMINI_URL}/models/{model}:generateContent",
+            headers={"x-goog-api-key": api_key},  # header, so the key never appears in URLs or logs
+            json={
+                "systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "responseSchema": gemini_schema(schema),
+                    "temperature": 0.4,
+                    "maxOutputTokens": 16000,
+                },
+            },
+            timeout=timeout,
+        )
+    except httpx.TimeoutException:
+        raise _Retryable(f"{model} timed out")
+    if resp.status_code == 429:
+        raise _Retryable(f"rate limit reached on {model}")
+    if resp.status_code in (500, 503, 504):
+        raise _Retryable(f"{model} overloaded (HTTP {resp.status_code})")
+    if resp.status_code == 404:
+        raise _Retryable(f"model {model} not found")
+    if resp.status_code >= 400:
+        try:
+            msg = resp.json()["error"]["message"]
+        except Exception:
+            msg = resp.text[:200]
+        raise LLMError(f"Gemini error {resp.status_code}: {msg}")
+    data = resp.json()
+    candidates = data.get("candidates") or []
+    if not candidates:
+        reason = data.get("promptFeedback", {}).get("blockReason", "no answer")
+        raise LLMError(f"Gemini returned nothing ({reason})")
+    first = candidates[0]
+    finish = first.get("finishReason", "STOP")
+    if finish == "MAX_TOKENS":
+        raise LLMError("Gemini's answer was cut off (MAX_TOKENS)")
+    if finish not in ("STOP", "FINISH_REASON_UNSPECIFIED"):
+        raise LLMError(f"Gemini declined ({finish})")
+    parts = first.get("content", {}).get("parts", [])
+    return "".join(p.get("text", "") for p in parts if not p.get("thought"))
+
+
+# -- Claude ---------------------------------------------------------------------------------
+
+def _anthropic(system: str, prompt: str, schema: dict, *, model: str, effort: str, client) -> str:
+    import anthropic
+
+    client = client or anthropic.Anthropic()
+    extra = {}
+    if model in SERVER_FALLBACK_MODELS:
+        # If a safety classifier declines, the API retries on a fallback model in the same call.
+        extra = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
+    response = client.beta.messages.create(
+        model=model,
+        max_tokens=16000,
+        system=system,
+        messages=[{"role": "user", "content": prompt}],
+        output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
+        **extra,
+    )
+    if response.stop_reason == "refusal":
+        raise LLMError("model declined the request")
+    if response.stop_reason == "max_tokens":
+        raise LLMError("response truncated (max_tokens)")
+    return next((b.text for b in response.content if b.type == "text"), "")
+
+
+# -- Ollama ---------------------------------------------------------------------------------
+
+def _ollama(system: str, prompt: str, schema: dict, *, model: str, host: str, client) -> str:
+    client = client or httpx.Client(timeout=900)  # a Pi can take minutes to read a long prompt
+    resp = client.post(
+        f"{host.rstrip('/')}/api/chat",
+        json={
+            "model": model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+            "format": schema,
+            "stream": False,
+            # Ollama's default context (2-4k tokens) would silently cut the prompt.
+            "options": {"num_ctx": 12288, "temperature": 0.3},
+        },
+    )
+    if resp.status_code == 404:
+        raise LLMError(f"Ollama model {model!r} not found; run `ollama pull {model}`")
+    resp.raise_for_status()
+    return resp.json()["message"]["content"]
+
+
+def call_from_settings(settings, system: str, prompt: str, schema: dict, *, client=None, meta: dict | None = None) -> object:
+    """complete_json() with the provider/model/keys from Settings."""
+    provider = settings.rerank_provider
+    if provider is None:
+        raise LLMError("no AI model configured (set GEMINI_API_KEY or ANTHROPIC_API_KEY)")
+    return complete_json(
+        provider, settings.rerank_model, system, prompt, schema,
+        effort=settings.llm_effort, api_key=settings.gemini_api_key, ollama_host=settings.ollama_host, client=client,
+        meta=meta,
+    )

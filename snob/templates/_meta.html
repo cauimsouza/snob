@@ -1,0 +1,7 @@
+{# Director · country · genres · runtime. Expects `m`. #}
+{% set parts = [] %}
+{% if m.director %}{% set _ = parts.append(m.director) %}{% endif %}
+{% if m.countries %}{% set _ = parts.append(m.countries[:2] | map("short_country") | join(" / ")) %}{% endif %}
+{% if m.genres %}{% set _ = parts.append(m.genres[:3] | join(", ")) %}{% endif %}
+{% if m.runtime %}{% set _ = parts.append(m.runtime ~ " min") %}{% endif %}
+<p class="facts">{{ parts | join(" · ") }}</p>

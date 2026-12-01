@@ -1,0 +1,9 @@
+<div class="done">
+  <p>
+    <strong>{{ movie.title if movie else "Film" }}</strong>
+    {% if kind == "want_to_watch" %}added to your <a href="{{ root }}/watchlist">watchlist</a>.
+    {% elif kind == "seen" %}marked as seen{% if rating %} (★ {{ rating }}){% endif %}. That feeds into your next recommendations.
+    {% else %}won't be suggested again, and similar films will rank a little lower.{% endif %}
+  </p>
+  <button class="quiet" hx-post="{{ root }}/undo/{{ tmdb_id }}" hx-target="closest .done" hx-swap="outerHTML">Undo</button>
+</div>

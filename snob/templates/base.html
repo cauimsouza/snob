@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}snob{% endblock %}</title>
+  <link rel="stylesheet" href="{{ root }}/static/style.css?v={{ asset_v }}">
+  <script src="{{ root }}/static/htmx.min.js?v={{ asset_v }}" defer></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="{{ root }}/">snob</a>
+    <nav>
+      <a href="{{ root }}/">For you</a>
+      <a href="{{ root }}/films">My films</a>
+      <a href="{{ root }}/watchlist">Watchlist</a>
+      <a href="{{ root }}/search">Search</a>
+    </nav>
+  </header>
+  <main>{% block main %}{% endblock %}</main>
+  <script>
+    // Star rating: while hovering, show the rating a click would give (e.g. "3½").
+    document.addEventListener("mouseover", (e) => {
+      const star = e.target.closest(".star");
+      if (!star) return;
+      const label = star.closest(".stars-line").querySelector(".star-label");
+      label.textContent = star.dataset.label;
+      label.classList.add("preview");
+    });
+    document.addEventListener("mouseout", (e) => {
+      const stars = e.target.closest(".stars");
+      if (!stars || stars.contains(e.relatedTarget)) return;
+      const label = stars.closest(".stars-line").querySelector(".star-label");
+      label.textContent = label.dataset.current;
+      label.classList.remove("preview");
+    });
+  </script>
+</body>
+</html>

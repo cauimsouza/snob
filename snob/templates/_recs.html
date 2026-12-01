@@ -1,0 +1,46 @@
+<section id="recs">
+  <div class="recs-head">
+    <h1>Ten films for you</h1>
+    <button class="refresh" hx-post="{{ root }}/refresh" hx-target="#recs" hx-swap="outerHTML"
+            hx-indicator="#recs" hx-disabled-elt="this">
+      {{ "Generate" if not payload else "Regenerate" }}
+    </button>
+  </div>
+  <p class="meta">
+    {% if payload %}
+      Generated {{ payload.generated_at | nice_datetime }} UTC
+      {% if payload.model %}· ranked by {{ payload.model }}{% endif %}
+      {% if stale %}· <strong>your ratings changed since then</strong>{% endif %}
+    {% else %}
+      Nothing generated yet.
+    {% endif %}
+    <span class="working">Working… (the ranking step takes a little while)</span>
+  </p>
+  {% if payload and payload.error %}<p class="warn">Fell back to scoring order: {{ payload.error }}</p>{% endif %}
+
+  <ol class="cards">
+    {% for it in items %}
+    <li class="card">
+      {% if it.poster_path %}
+        <img class="poster" src="https://image.tmdb.org/t/p/w342{{ it.poster_path }}" alt="" loading="lazy">
+      {% else %}<div class="poster none"></div>{% endif %}
+      <div class="body">
+        <h2><a href="{{ root }}/film/{{ it.tmdb_id }}">{{ it.title }}</a>
+          <span class="year">{{ it.year or "" }}</span></h2>
+        {% with m = it %}{% include "_meta.html" %}{% endwith %}
+        <p class="reason">{{ it.reason }}</p>
+        {% if it.providers %}
+        <p class="providers">{% for p in it.providers %}<span class="badge">{{ p.name }}</span>{% endfor %}</p>
+        {% endif %}
+        <details class="more"><summary>Plot and signals</summary>
+          <p>{{ it.overview }}</p>
+          <ul>{% for s in it.signals %}<li>{{ s }}</li>{% endfor %}</ul>
+        </details>
+        {% with tmdb_id = it.tmdb_id %}{% include "_buttons.html" %}{% endwith %}
+      </div>
+    </li>
+    {% else %}
+    {% if payload %}<li class="empty">You've dealt with every film on this list. Regenerate for more.</li>{% endif %}
+    {% endfor %}
+  </ol>
+</section>

@@ -1,0 +1,48 @@
+{# Your status for one film + controls. Expects `s` (FilmStatus); `compact` inside cards. #}
+{% set base = root ~ "/film/" ~ s.tmdb_id %}
+{% set qs = "?compact=1" if compact else "" %}
+{% set current = s.rating | rating_label %}
+<div class="rate-box{{ ' compact' if compact }}" hx-target="this" hx-swap="outerHTML">
+  <div class="rate-main">
+    <div class="stars-line">
+      <div class="stars{{ ' rated' if s.rating }}" role="group" aria-label="Your rating">
+        {% for r in rating_choices %}
+        <button class="star {{ 'left' if r % 1 else 'right' }}{{ ' on' if s.rating and r <= s.rating }}"
+                data-label="{{ r | rating_label }}" aria-label="Rate {{ r }} stars"
+                hx-post="{{ base }}/rate{{ qs }}" hx-vals='{"rating": "{{ r }}"}'><span>★</span></button>
+        {% endfor %}
+      </div>
+      <span class="star-label" data-current="{{ current }}">{{ current }}</span>
+    </div>
+    <div class="status-line">
+      {% if s.watched %}
+        <span class="tag watched">Watched{% if s.watched_date %} {{ s.watched_date | nice_date }}{% endif %}</span>
+      {% else %}
+        <button hx-post="{{ base }}/watched{{ qs }}">Watched</button>
+        {% if s.on_watchlist %}
+          <button class="on" hx-post="{{ base }}/watchlist-remove{{ qs }}" title="Remove from watchlist">✓ On watchlist</button>
+        {% else %}
+          <button hx-post="{{ base }}/watchlist-add{{ qs }}">Want to watch</button>
+        {% endif %}
+      {% endif %}
+    </div>
+  </div>
+
+  {% if s.watched or not compact %}
+  <div class="manage">
+    {% if s.watched %}
+      {% if s.rating %}<button class="link" hx-post="{{ base }}/unrate{{ qs }}">Clear rating</button>{% endif %}
+      <details class="change-date">
+        <summary>Change date</summary>
+        <input type="date" name="watched_date" value="{{ s.watched_date or '' }}"
+               hx-post="{{ base }}/date{{ qs }}" hx-trigger="change">
+      </details>
+      <button class="link" hx-post="{{ base }}/unwatch{{ qs }}" hx-confirm="Remove this film from your films?">Remove from my films</button>
+    {% elif s.not_interested %}
+      <button class="link" hx-post="{{ base }}/interested{{ qs }}">Undo “not interested”</button>
+    {% else %}
+      <button class="link" hx-post="{{ base }}/not-interested{{ qs }}">Not interested</button>
+    {% endif %}
+  </div>
+  {% endif %}
+</div>
