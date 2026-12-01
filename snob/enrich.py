@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from datetime import date
 from typing import Iterable
 
 from .tmdb import TMDB, TMDBError
@@ -106,21 +107,41 @@ def ensure_movie(conn: sqlite3.Connection, tmdb: TMDB | None, tmdb_id: int) -> b
     return row is not None
 
 
-def enrich(conn: sqlite3.Connection, tmdb: TMDB, ids: Iterable[int] | None = None, *, stale_days: int = 60) -> int:
-    """Fetch full details (credits, keywords) for the given ids, or for every rated or candidate
-    film that hasn't been detailed yet / is older than `stale_days`."""
+# How often film details are re-fetched. Recent and upcoming films are still being filled in on TMDB
+# (summaries, posters, cast) and their ratings move; older films barely change.
+RECENT_YEARS = 2          # released this year or in the previous two
+RECENT_REFRESH_DAYS = 30
+OLD_REFRESH_DAYS = 365
+MAX_REFRESH_PER_RUN = 500  # spreads the yearly refreshes out instead of all on one night
+
+
+def films_to_enrich(conn: sqlite3.Connection, *, today: date | None = None,
+                    max_refresh: int = MAX_REFRESH_PER_RUN) -> list[int]:
+    """Rated, candidate and feedback films that have no details yet (all of them), plus films whose
+    details are due for a refresh (up to `max_refresh`, longest-unrefreshed first)."""
+    cutoff_year = (today or date.today()).year - RECENT_YEARS
+    wanted = """SELECT tmdb_id FROM ratings UNION SELECT tmdb_id FROM candidates UNION SELECT tmdb_id FROM feedback"""
+    missing = [r[0] for r in conn.execute(
+        f"""SELECT w.tmdb_id FROM ({wanted}) w LEFT JOIN movies m USING (tmdb_id)
+            WHERE m.tmdb_id IS NULL OR m.detailed = 0 OR m.countries IS NULL"""
+    )]
+    due = [r[0] for r in conn.execute(
+        f"""SELECT m.tmdb_id FROM movies m JOIN ({wanted}) w USING (tmdb_id)
+            WHERE m.detailed = 1 AND m.countries IS NOT NULL
+              AND m.updated_at <= datetime('now', CASE WHEN m.year IS NOT NULL AND m.year < ?
+                                                       THEN '-{OLD_REFRESH_DAYS} days'
+                                                       ELSE '-{RECENT_REFRESH_DAYS} days' END)
+            ORDER BY m.updated_at LIMIT ?""",
+        (cutoff_year, max_refresh),
+    )]
+    return missing + due
+
+
+def enrich(conn: sqlite3.Connection, tmdb: TMDB, ids: Iterable[int] | None = None) -> int:
+    """Fetch full details (credits, keywords, countries) for the given ids, or for the films
+    films_to_enrich() picks: everything without details, and films due for a refresh."""
     if ids is None:
-        rows = conn.execute(
-            f"""
-            SELECT tmdb_id FROM (SELECT tmdb_id FROM ratings UNION SELECT tmdb_id FROM candidates
-                                 UNION SELECT tmdb_id FROM feedback)
-            WHERE tmdb_id NOT IN (
-                SELECT tmdb_id FROM movies
-                WHERE detailed = 1 AND countries IS NOT NULL
-                  AND updated_at > datetime('now', '-{int(stale_days)} days'))
-            """
-        ).fetchall()
-        ids = [r[0] for r in rows]
+        ids = films_to_enrich(conn)
     ids = list(ids)
     done = 0
     for i, tmdb_id in enumerate(ids, 1):

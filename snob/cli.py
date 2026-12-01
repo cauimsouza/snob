@@ -85,7 +85,7 @@ def cmd_build_pool(conn, settings, args):
 def cmd_enrich(conn, settings, args):
     from .enrich import enrich
 
-    n = enrich(conn, _tmdb(conn, settings), stale_days=args.stale_days)
+    n = enrich(conn, _tmdb(conn, settings))
     print(f"Enriched {n} films.")
 
 
@@ -310,8 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--rec-pages", type=int, default=2)
     s.set_defaults(func=cmd_build_pool)
 
-    s = sub.add_parser("enrich", help="fetch TMDB details for rated and candidate films")
-    s.add_argument("--stale-days", type=int, default=60)
+    s = sub.add_parser("enrich", help="fetch TMDB details for new films, and refresh ones that are due")
     s.set_defaults(func=cmd_enrich)
 
     s = sub.add_parser("embed", help="embed plots of films that have no vector yet")

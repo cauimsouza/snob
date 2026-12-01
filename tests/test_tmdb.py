@@ -80,3 +80,30 @@ def test_enrich_fills_rated_films_and_resets_vector(conn):
     assert tuple(row) == ("Michael Mann", 1, 170)
     assert conn.execute("SELECT COUNT(*) FROM movie_vectors").fetchone()[0] == 0  # will be re-embedded
     assert enrich(conn, t) == 0  # fresh now
+
+
+def test_refresh_policy_by_film_age(conn):
+    from datetime import date
+
+    from snob.enrich import films_to_enrich
+
+    def film(tmdb_id, year, days_ago, detailed=1, countries="[]"):
+        conn.execute(
+            """INSERT INTO movies(tmdb_id, title, year, detailed, countries, updated_at)
+               VALUES (?, 'x', ?, ?, ?, datetime('now', ?))""",
+            (tmdb_id, year, detailed, countries, f"-{days_ago} days"),
+        )
+        conn.execute("INSERT INTO candidates(tmdb_id, source) VALUES (?, 'top_rated')", (tmdb_id,))
+
+    film(1, 1962, 200)               # old film, refreshed 200 days ago: not due (yearly)
+    film(2, 1962, 400)               # old film, 400 days ago: due
+    film(3, 2025, 40)                # recent film, 40 days ago: due (monthly)
+    film(4, 2025, 10)                # recent film, 10 days ago: not due
+    film(5, None, 40)                # unknown/upcoming release: treated as recent, due
+    film(6, 1962, 1, detailed=0)     # never detailed: always fetched
+    film(7, 1962, 1, countries=None)  # missing countries: always fetched
+    conn.execute("INSERT INTO ratings(tmdb_id, rating, source) VALUES (8, 5, 'app')")  # not in movies at all
+    today = date(2026, 12, 1)
+    assert set(films_to_enrich(conn, today=today)) == {2, 3, 5, 6, 7, 8}
+    # The refresh cap never holds back films that have no details yet.
+    assert set(films_to_enrich(conn, today=today, max_refresh=1)) == {6, 7, 8, 2}

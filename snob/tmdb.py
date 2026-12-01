@@ -124,7 +124,7 @@ class TMDB:
         return self.get(f"/movie/{tmdb_id}/recommendations", {"page": page}, ttl=30 * DAY)
 
     def top_rated(self, page: int = 1) -> dict:
-        return self.get("/movie/top_rated", {"page": page}, ttl=7 * DAY)
+        return self.get("/movie/top_rated", {"page": page}, ttl=30 * DAY)  # moves slowly
 
     def popular(self, page: int = 1) -> dict:
         return self.get("/movie/popular", {"page": page}, ttl=DAY)
@@ -136,7 +136,7 @@ class TMDB:
         return self.get("/discover/movie", {**params, "page": page, "include_adult": "false"}, ttl=7 * DAY)
 
     def genres(self) -> dict[int, str]:
-        data = self.get("/genre/movie/list", ttl=30 * DAY)
+        data = self.get("/genre/movie/list", ttl=365 * DAY)  # practically never changes
         return {g["id"]: g["name"] for g in data.get("genres", [])}
 
     def watch_providers(self, tmdb_id: int, region: str) -> dict:
