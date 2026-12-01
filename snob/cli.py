@@ -188,6 +188,67 @@ def cmd_export(conn, settings, args):
     print(f"Wrote {len(rows)} films to {args.out}")
 
 
+def cmd_export_diary(conn, settings, args):
+    """Your diary (ratings, watched dates, watchlist, dismissals) as a small pasteable text block.
+    Everything else (pool, details, embeddings) can be rebuilt with `snob nightly`."""
+    import base64
+    import gzip
+    import json
+
+    diary = {
+        "v": 1,
+        "ratings": [list(r) for r in conn.execute("SELECT tmdb_id, rating, watched_date, source FROM ratings")],
+        "feedback": [list(r) for r in conn.execute("SELECT tmdb_id, kind, created_at FROM feedback")],
+        "letterboxd_map": [list(r) for r in conn.execute("SELECT letterboxd_uri, tmdb_id, method FROM letterboxd_map")],
+    }
+    blob = base64.encodebytes(gzip.compress(json.dumps(diary, separators=(",", ":")).encode())).decode()
+    print("# Paste this into the Pi's terminal, in ~/snob:")
+    print("cat > diary.txt <<'EOF'")
+    print(blob.strip())
+    print("EOF")
+    print("docker exec -i snob snob import-diary < diary.txt")
+
+
+def cmd_import_diary(conn, settings, args):
+    import base64
+    import binascii
+    import gzip
+    import json
+
+    from .enrich import ensure_movie
+
+    raw = (open(args.file).read() if args.file != "-" else sys.stdin.read()).strip()
+    try:
+        diary = json.loads(raw) if raw.startswith("{") else json.loads(gzip.decompress(base64.b64decode(raw)))
+    except (binascii.Error, OSError, ValueError) as e:
+        sys.exit(f"Couldn't read the diary ({e}). Paste the whole block, including every line.")
+    tmdb = _tmdb(conn, settings)
+    missing = 0
+    for tmdb_id, rating, watched_date, source in diary["ratings"]:
+        if not ensure_movie(conn, tmdb, tmdb_id):
+            conn.execute("INSERT OR IGNORE INTO movies(tmdb_id, title, detailed) VALUES (?, '?', 0)", (tmdb_id,))
+            missing += 1
+        conn.execute(
+            """INSERT INTO ratings(tmdb_id, rating, watched_date, source) VALUES (?, ?, ?, ?)
+               ON CONFLICT(tmdb_id) DO UPDATE SET rating=excluded.rating, watched_date=excluded.watched_date,
+                   source=excluded.source, updated_at=datetime('now')""",
+            (tmdb_id, rating, watched_date, source),
+        )
+    added_feedback = 0
+    for tmdb_id, kind, created_at in diary["feedback"]:
+        if not conn.execute("SELECT 1 FROM feedback WHERE tmdb_id=? AND kind=?", (tmdb_id, kind)).fetchone():
+            ensure_movie(conn, tmdb, tmdb_id)
+            conn.execute("INSERT INTO feedback(tmdb_id, kind, created_at) VALUES (?, ?, ?)", (tmdb_id, kind, created_at))
+            added_feedback += 1
+    conn.executemany("INSERT OR IGNORE INTO letterboxd_map(letterboxd_uri, tmdb_id, method) VALUES (?, ?, ?)",
+                     diary.get("letterboxd_map", []))
+    conn.commit()
+    print(f"Imported {len(diary['ratings'])} films and {added_feedback} watchlist/feedback entries.")
+    if missing:
+        print(f"{missing} films couldn't be fetched from TMDB; the nightly job will retry them.")
+    print("Next: ./jobs.sh nightly   (builds the candidate pool and embeddings; takes a while the first time)")
+
+
 def cmd_serve(conn, settings, args):
     import uvicorn
 
@@ -257,6 +318,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dir", type=Path, default=Path("data/backups"))
     s.add_argument("--keep", type=int, default=14)
     s.set_defaults(func=cmd_backup)
+
+    sub.add_parser("export-diary", help="print your diary as a pasteable text block (for moving to the Pi)") \
+        .set_defaults(func=cmd_export_diary)
+    s = sub.add_parser("import-diary", help="import a diary block made by export-diary")
+    s.add_argument("file", nargs="?", default="-", help="file with the block (default: stdin)")
+    s.set_defaults(func=cmd_import_diary)
 
     s = sub.add_parser("export", help="export your films (or watchlist) as a Letterboxd-importable CSV")
     s.add_argument("out", type=Path)

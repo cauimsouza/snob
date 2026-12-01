@@ -156,3 +156,33 @@ def test_export_and_backup(tmp_path, monkeypatch, capsys):
     backups = sorted((tmp_path / "bk").glob("snob-*.db"))
     assert len(backups) == 2
     assert connect(backups[-1]).execute("SELECT rating FROM ratings WHERE tmdb_id=1").fetchone()[0] == 4.0
+
+
+def test_export_and_import_diary(tmp_path, monkeypatch, capsys):
+    import snob.cli as cli
+
+    src = tmp_path / "src.db"
+    conn = connect(src)
+    add_movie(conn, 1, "Persona", year=1966)
+    add_movie(conn, 2, "Stalker", year=1979)
+    library.set_watched(conn, 1, 4.5, watched_date="2024-02-03")
+    library.set_watchlist(conn, 2, True)
+    conn.close()
+    monkeypatch.setenv("SNOB_DB", str(src))
+    main(["export-diary"])
+    out = capsys.readouterr().out
+    block = out.split("<<'EOF'\n")[1].split("\nEOF")[0]
+    (tmp_path / "diary.txt").write_text(block)
+
+    monkeypatch.setenv("SNOB_DB", str(tmp_path / "dest.db"))
+    monkeypatch.setattr(cli, "_tmdb", lambda conn, settings: FakeTMDB(details={1: {**DETAILS, "id": 1}, 2: {**DETAILS, "id": 2}}))
+    main(["import-diary", str(tmp_path / "diary.txt")])
+    dest = connect(tmp_path / "dest.db")
+    assert tuple(dest.execute("SELECT rating, watched_date, source FROM ratings WHERE tmdb_id=1").fetchone()) == (4.5, "2024-02-03", "app")
+    assert library.status(dest, 2).on_watchlist
+    main(["import-diary", str(tmp_path / "diary.txt")])  # idempotent
+    assert dest.execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 1
+
+    (tmp_path / "bad.txt").write_text("not a diary")
+    with pytest.raises(SystemExit):
+        main(["import-diary", str(tmp_path / "bad.txt")])
