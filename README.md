@@ -113,8 +113,16 @@ whodunnit" ([snob/ask.py](snob/ask.py)). Each prompt works like this:
 
 Answers are cached for 24 hours per prompt.
 
-The model is chosen by one setting, `SNOB_LLM_PROVIDER` (`auto` picks Claude if `ANTHROPIC_API_KEY` is set, then
-Gemini if `GEMINI_API_KEY` is set):
+The model is chosen by one setting, `SNOB_LLM_PROVIDER`. `auto` picks Claude if `ANTHROPIC_API_KEY` is set, then
+OpenRouter if `OPENROUTER_API_KEY` is set, then Gemini if `GEMINI_API_KEY` is set. To try it from a terminal (on the Pi:
+`docker exec snob snob ask "…"`), run `snob ask "a nouvelle vague film"`.
+
+- **OpenRouter (free models)**: `SNOB_OPENROUTER_MODEL` is a fallback chain that OpenRouter works through itself, by
+  default `nvidia/nemotron-3.5-super-vl:free,baidu/ernie-5.5-flash-preview:free,google/gemma-4-31b-it:free`. The
+  free lineup changes, so check openrouter.ai/models (filter by price: free) if they disappear. Free models are rate
+  limited, and their providers may keep your prompts: OpenRouter's privacy settings must allow free endpoints, or the
+  request is refused. Your prompts include the titles of films you've watched. "For you" stays on the instant
+  scoring-only list unless you set `SNOB_LLM_RERANK=on`.
 
 - **Gemini (free tier)**: `SNOB_GEMINI_MODEL` is a fallback chain, by default
   `gemini-3.8-flash,gemini-3.5-flash,gemini-3.1-flash-lite`. The free tier is often overloaded. An

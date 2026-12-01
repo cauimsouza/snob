@@ -66,7 +66,7 @@ def generate(
     if provider and top:
         picks, error = llm_rerank(
             top, ratings, movies, provider=provider, model=settings.rerank_model, effort=settings.llm_effort,
-            ollama_host=settings.ollama_host, api_key=settings.gemini_api_key, client=llm_client, meta=meta,
+            ollama_host=settings.ollama_host, api_key=settings.llm_api_key, client=llm_client, meta=meta,
         )
     else:
         from .rerank import fallback_picks

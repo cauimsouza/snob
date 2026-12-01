@@ -38,11 +38,14 @@ def complete_json(
     client=None,
     meta: dict | None = None,
 ) -> object:
-    """`model` may be a comma-separated fallback chain (Gemini). `meta["model"]` gets the model that answered."""
+    """`model` may be a comma-separated fallback chain (Gemini, OpenRouter). `meta["model"]` gets the model
+    that answered."""
     meta = meta if meta is not None else {}
     meta["model"] = model.split(",")[0].strip()
     if provider == "gemini":
         text = _gemini_with_fallback(system, prompt, schema, models=model, api_key=api_key, client=client, meta=meta)
+    elif provider == "openrouter":
+        text = _openrouter(system, prompt, schema, models=model, api_key=api_key, client=client, meta=meta)
     elif provider == "anthropic":
         text = _anthropic(system, prompt, schema, model=model, effort=effort, client=client)
     elif provider == "ollama":
@@ -50,9 +53,18 @@ def complete_json(
     else:
         raise LLMError(f"unknown LLM provider {provider!r}")
     try:
-        return json.loads(text)
+        return json.loads(_strip_fences(text))
     except json.JSONDecodeError as e:
         raise LLMError(f"model returned invalid JSON: {e}") from e
+
+
+def _strip_fences(text: str) -> str:
+    """Some models wrap JSON in ```json fences even when asked not to."""
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+        text = text.rsplit("```", 1)[0]
+    return text.strip()
 
 
 # -- Gemini ---------------------------------------------------------------------------------
@@ -159,6 +171,68 @@ def _gemini(system: str, prompt: str, schema: dict, *, model: str, api_key: str 
     return "".join(p.get("text", "") for p in parts if not p.get("thought"))
 
 
+# -- OpenRouter -----------------------------------------------------------------------------
+
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_TIMEOUT = 90.0
+
+
+def _openrouter(system: str, prompt: str, schema: dict, *, models: str, api_key: str | None, client, meta: dict) -> str:
+    """OpenRouter's OpenAI-compatible chat API. The comma-separated chain goes in `models`, so OpenRouter
+    itself falls back to the next model when one is down or rate limited."""
+    if not api_key:
+        raise LLMError("OPENROUTER_API_KEY is not set")
+    chain = [m.strip() for m in models.split(",") if m.strip()]
+    client = client or httpx.Client(timeout=OPENROUTER_TIMEOUT)
+    # The schema is also spelled out in the instructions, for models without strict structured outputs.
+    system = f"{system}\n\nReply with only a JSON object matching this JSON Schema:\n{json.dumps(schema)}"
+    try:
+        resp = client.post(
+            OPENROUTER_URL,
+            headers={"Authorization": f"Bearer {api_key}", "X-Title": "snob"},
+            json={
+                "model": chain[0],
+                "models": chain,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "answer", "strict": True, "schema": schema},
+                },
+                "temperature": 0.4,
+                "max_tokens": 8000,
+            },
+        )
+    except httpx.TimeoutException:
+        raise LLMError("OpenRouter timed out. Free models can be slow; try again shortly.")
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    err = (data.get("error") or {}) if isinstance(data, dict) else {}
+    msg = err.get("message") or resp.text[:200]
+    if resp.status_code == 401:
+        raise LLMError("OpenRouter rejected the API key (check OPENROUTER_API_KEY).")
+    if resp.status_code == 402:
+        raise LLMError("OpenRouter says the account needs credits for this model.")
+    if resp.status_code == 429:
+        raise LLMError("OpenRouter's free-model rate limit was reached. Try again later.")
+    if resp.status_code == 404 and "data policy" in msg.lower():
+        raise LLMError(
+            "OpenRouter has no free endpoint matching your privacy settings. Free models need "
+            "openrouter.ai/settings/privacy to allow free endpoints that may use your prompts."
+        )
+    if resp.status_code >= 400 or err:
+        raise LLMError(f"OpenRouter error {err.get('code', resp.status_code)}: {msg}")
+    choices = data.get("choices") or []
+    if not choices:
+        raise LLMError("OpenRouter returned no answer.")
+    choice = choices[0]
+    if choice.get("finish_reason") == "length":
+        raise LLMError("The model's answer was cut off.")
+    meta["model"] = data.get("model") or chain[0]
+    return (choice.get("message") or {}).get("content") or ""
+
+
 # -- Claude ---------------------------------------------------------------------------------
 
 def _anthropic(system: str, prompt: str, schema: dict, *, model: str, effort: str, client) -> str:
@@ -212,6 +286,6 @@ def call_from_settings(settings, system: str, prompt: str, schema: dict, *, clie
         raise LLMError("no AI model configured (set GEMINI_API_KEY or ANTHROPIC_API_KEY)")
     return complete_json(
         provider, settings.rerank_model, system, prompt, schema,
-        effort=settings.llm_effort, api_key=settings.gemini_api_key, ollama_host=settings.ollama_host, client=client,
+        effort=settings.llm_effort, api_key=settings.llm_api_key, ollama_host=settings.ollama_host, client=client,
         meta=meta,
     )

@@ -136,6 +136,7 @@ def test_provider_resolution(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     assert Settings(llm_provider="auto").rerank_provider is None
     assert Settings(llm_provider="anthropic").rerank_provider is None
     s = Settings(llm_provider="ollama", ollama_model="llama3.2:3b", llm_model="claude-haiku-5-5")

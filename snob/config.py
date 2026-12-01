@@ -43,6 +43,14 @@ class Settings:
         ))
     # Rerank "For you" with the LLM? Default: yes for Claude/Ollama, no for Gemini (free tier is often
     # overloaded, which would make Regenerate slow and stop the automatic refresh).
+    openrouter_api_key: str | None = field(default_factory=lambda: os.environ.get("OPENROUTER_API_KEY") or None)
+    openrouter_model: str = field(
+        default_factory=lambda: os.environ.get(
+            "SNOB_OPENROUTER_MODEL",
+            # Free models with structured outputs (fallback chain; the free lineup changes over time)
+            "nvidia/nemotron-3.5-super-vl:free,baidu/ernie-5.5-flash-preview:free,google/gemma-4-31b-it:free",
+        )
+    )
     llm_rerank: str = field(default_factory=lambda: os.environ.get("SNOB_LLM_RERANK", "auto").lower())
     llm_effort: str = field(default_factory=lambda: os.environ.get("SNOB_LLM_EFFORT", "low"))
     cf_access_team_domain: str | None = field(default_factory=lambda: os.environ.get("CF_ACCESS_TEAM_DOMAIN") or None)
@@ -68,12 +76,16 @@ class Settings:
         if self.llm_provider == "auto":
             if self.has_anthropic:
                 return "anthropic"
+            if self.openrouter_api_key:
+                return "openrouter"
             return "gemini" if self.gemini_api_key else None
         if self.llm_provider in ("none", "off", ""):
             return None
         if self.llm_provider == "anthropic" and not self.has_anthropic:
             return None
         if self.llm_provider == "gemini" and not self.gemini_api_key:
+            return None
+        if self.llm_provider == "openrouter" and not self.openrouter_api_key:
             return None
         return self.llm_provider
 
@@ -85,11 +97,18 @@ class Settings:
             return None
         if self.llm_rerank in ("on", "1", "true", "yes"):
             return provider
-        return None if provider == "gemini" else provider
+        return None if provider in ("gemini", "openrouter") else provider
 
     @property
     def rerank_model(self) -> str:
-        return {"ollama": self.ollama_model, "gemini": self.gemini_model}.get(self.rerank_provider, self.llm_model)
+        return {"ollama": self.ollama_model, "gemini": self.gemini_model, "openrouter": self.openrouter_model}.get(
+            self.rerank_provider, self.llm_model
+        )
+
+    @property
+    def llm_api_key(self) -> str | None:
+        """The key for the hosted providers that take one as a parameter (Claude reads its own)."""
+        return {"gemini": self.gemini_api_key, "openrouter": self.openrouter_api_key}.get(self.rerank_provider)
 
 
 def get_settings() -> Settings:

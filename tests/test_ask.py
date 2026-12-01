@@ -73,6 +73,52 @@ def test_gemini_timeout_moves_on_and_deadline_stops(monkeypatch):
     assert calls == []
 
 
+def test_openrouter_request_and_fallback_model(monkeypatch):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={
+            "model": "baidu/ernie-5.5-flash-preview:free",
+            "choices": [{"finish_reason": "stop", "message": {"content": "```json\n{\"ok\": true}\n```"}}],
+        })
+
+    meta = {}
+    out = complete_json("openrouter", "a:free, b:free", "sys", "hi", {"type": "object"}, api_key="KEY",
+                        client=httpx.Client(transport=httpx.MockTransport(handler)), meta=meta)
+    assert out == {"ok": True}  # code fences stripped
+    assert meta["model"] == "baidu/ernie-5.5-flash-preview:free"  # the model that actually answered
+    req = calls[0]
+    assert req.headers["Authorization"] == "Bearer KEY" and "KEY" not in str(req.url)
+    body = json.loads(req.content)
+    assert body["model"] == "a:free" and body["models"] == ["a:free", "b:free"]
+    assert body["response_format"]["json_schema"]["strict"] is True
+    assert "JSON Schema" in body["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("status,body,expected", [
+    (401, {"error": {"message": "No auth"}}, "rejected the API key"),
+    (429, {"error": {"message": "Rate limit"}}, "rate limit"),
+    (404, {"error": {"message": "No endpoints found matching your data policy"}}, "privacy"),
+    (200, {"error": {"code": 502, "message": "Provider returned error"}}, "Provider returned error"),
+    (200, {"choices": []}, "no answer"),
+])
+def test_openrouter_errors(status, body, expected):
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(status, json=body)))
+    with pytest.raises(LLMError, match=expected):
+        complete_json("openrouter", "m:free", "s", "p", {"type": "object"}, api_key="k", client=client)
+
+
+def test_openrouter_settings(monkeypatch):
+    for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    s = Settings(llm_provider="auto", openrouter_api_key="or-key", gemini_api_key="g-key")
+    assert s.rerank_provider == "openrouter" and s.llm_api_key == "or-key"
+    assert s.rerank_model.startswith("nvidia/") and s.for_you_llm is None
+    assert Settings(llm_provider="gemini", openrouter_api_key="or", gemini_api_key="g").llm_api_key == "g"
+    assert Settings(llm_provider="openrouter", openrouter_api_key=None).rerank_provider is None
+
+
 def test_gemini_bad_key_is_not_retried():
     calls = []
 

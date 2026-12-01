@@ -249,6 +249,23 @@ def cmd_import_diary(conn, settings, args):
     print("Next: ./jobs.sh nightly   (builds the candidate pool and embeddings; takes a while the first time)")
 
 
+def cmd_ask(conn, settings, args):
+    """Try a prompt from the terminal (same pipeline as the box on "For you")."""
+    from .ask import ask
+
+    if settings.rerank_provider is None:
+        sys.exit("No AI model configured: set OPENROUTER_API_KEY, GEMINI_API_KEY or ANTHROPIC_API_KEY.")
+    print(f"Asking {settings.rerank_provider} ({settings.rerank_model.split(',')[0]})...")
+    result = ask(conn, settings, " ".join(args.prompt), tmdb=_tmdb(conn, settings), use_cache=not args.fresh)
+    if result["error"]:
+        sys.exit(result["error"])
+    print(f"Understood as: {result['summary']}  [answered by {result['model']}]")
+    for n, it in enumerate(result["items"], 1):
+        print(f"{n:2}. {it['title']} ({it['year']}) — {it['director']}")
+        if it["reason"]:
+            print(f"      {it['reason']}")
+
+
 def cmd_serve(conn, settings, args):
     import uvicorn
 
@@ -324,6 +341,11 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("import-diary", help="import a diary block made by export-diary")
     s.add_argument("file", nargs="?", default="-", help="file with the block (default: stdin)")
     s.set_defaults(func=cmd_import_diary)
+
+    s = sub.add_parser("ask", help='recommendations from a prompt, e.g. snob ask "a nouvelle vague film"')
+    s.add_argument("prompt", nargs="+")
+    s.add_argument("--fresh", action="store_true", help="ignore the 24-hour cache")
+    s.set_defaults(func=cmd_ask)
 
     s = sub.add_parser("export", help="export your films (or watchlist) as a Letterboxd-importable CSV")
     s.add_argument("out", type=Path)
