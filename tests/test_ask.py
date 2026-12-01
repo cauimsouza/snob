@@ -196,6 +196,22 @@ def test_resolve_title_requires_matching_title():
     assert resolve_title(tmdb, "Nonexistent", 2000) is None
 
 
+def test_named_films_already_stored_need_no_tmdb_search(conn):
+    from snob.ask import gather
+
+    add_movie(conn, 269, "Breathless", year=1960)
+    add_movie(conn, 999, "Breathless", year=1983)  # the remake: a different year, must not be picked
+    conn.commit()
+    tmdb = make_tmdb()
+    plan = {"titles": [{"title": "Breathless", "year": 1960, "reason": "Godard."},
+                       {"title": "Pauline at the Beach", "year": 1983, "reason": "Rohmer."}],
+            "filters": {}}
+    cands = gather(tmdb, conn, plan)
+    assert {269, 37} <= set(cands) and 999 not in cands
+    # Only the film we didn't have was searched for on TMDB.
+    assert [q for q, _ in tmdb.search_calls] == ["Pauline at the Beach"]
+
+
 def test_discover_params():
     params = discover_params(make_tmdb(), PLAN["filters"])
     assert params["with_keywords"] == "1234"

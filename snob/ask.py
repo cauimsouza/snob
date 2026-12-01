@@ -117,6 +117,27 @@ def plan_query(settings, prompt: str, watched_titles: list[str], *, client=None,
     return {"summary": str(raw.get("summary") or ""), "titles": titles[:MAX_TITLES], "filters": filters}
 
 
+def local_title_index(conn: sqlite3.Connection) -> dict[str, list[tuple[int, int | None, int]]]:
+    """Normalised title (and original title) -> [(tmdb_id, year, vote_count)] for every film we already have."""
+    index: dict[str, list[tuple[int, int | None, int]]] = {}
+    for tmdb_id, title, original, year, votes in conn.execute(
+        "SELECT tmdb_id, title, original_title, year, vote_count FROM movies"
+    ):
+        for name in {normalize_title(title or ""), normalize_title(original or "")} - {""}:
+            index.setdefault(name, []).append((tmdb_id, year, votes or 0))
+    return index
+
+
+def resolve_local(index: dict, title: str, year: int | None) -> int | None:
+    """Same rule as resolve_title (title must match, year within 2), against films already stored locally."""
+    matches = [
+        (abs((y or year or 0) - (year or 0)), -votes, tmdb_id)
+        for tmdb_id, y, votes in index.get(normalize_title(title), [])
+        if not year or y is None or abs(y - year) <= 2
+    ]
+    return min(matches)[2] if matches else None
+
+
 def resolve_title(tmdb: TMDB, title: str, year: int | None) -> dict | None:
     """The TMDB film the model meant, or None. The title must match (title or original title);
     a same-year film with a different title is never accepted, since the model's reason would
@@ -198,6 +219,10 @@ def gather(tmdb: TMDB, conn: sqlite3.Connection, plan: dict) -> dict[int, Candid
     cands: dict[int, Candidate] = {}
     titles = plan["titles"]
 
+    # Films we already have locally need no TMDB search; only the rest are looked up.
+    index = local_title_index(conn)
+    local = [resolve_local(index, t["title"], t["year"]) for t in titles]
+
     def resolve(t: dict) -> dict | None:
         try:
             return resolve_title(tmdb, t["title"], t["year"])
@@ -205,13 +230,19 @@ def gather(tmdb: TMDB, conn: sqlite3.Connection, plan: dict) -> dict[int, Candid
             log.info("resolve %r: %s", t["title"], e)
             return None
 
+    to_search = [t for t, hit in zip(titles, local) if hit is None]
     with ThreadPoolExecutor(PARALLEL) as pool:  # network in parallel, database writes below on this thread
-        hits = list(pool.map(resolve, titles))
-    for i, (t, hit) in enumerate(zip(titles, hits)):
-        if not hit or hit.get("adult"):
-            continue
-        upsert_basic(conn, hit, genre_names)
-        c = cands.setdefault(hit["id"], Candidate(hit["id"], 0.0))
+        found = iter(list(pool.map(resolve, to_search)))
+    for i, t in enumerate(titles):
+        if local[i] is not None:
+            tmdb_id = local[i]
+        else:
+            hit = next(found)
+            if not hit or hit.get("adult"):
+                continue
+            upsert_basic(conn, hit, genre_names)
+            tmdb_id = hit["id"]
+        c = cands.setdefault(tmdb_id, Candidate(tmdb_id, 0.0))
         c.relevance = max(c.relevance, 1.0 - 0.5 * i / max(len(titles), 1))
         c.reason = c.reason or t["reason"] or None
         c.sources.add("named")
