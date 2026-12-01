@@ -93,7 +93,32 @@ def test_openrouter_request_and_fallback_model(monkeypatch):
     body = json.loads(req.content)
     assert body["model"] == "a:free" and body["models"] == ["a:free", "b:free"]
     assert body["response_format"]["json_schema"]["strict"] is True
+    assert body["reasoning"] == {"effort": "low"} and body["max_tokens"] >= 16000
     assert "JSON Schema" in body["messages"][0]["content"]
+
+
+def test_openrouter_cut_off_answer_moves_to_next_model():
+    calls = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body["models"])
+        if body["model"] == "thinker:free":
+            return httpx.Response(200, json={"model": "thinker:free",
+                                             "choices": [{"finish_reason": "length", "message": {"content": "{\"pi"}}]})
+        return httpx.Response(200, json={"model": body["model"],
+                                         "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]})
+
+    meta = {}
+    out = complete_json("openrouter", "thinker:free,steady:free", "s", "p", {"type": "object"}, api_key="k",
+                        client=httpx.Client(transport=httpx.MockTransport(handler)), meta=meta)
+    assert out == {} and meta["model"] == "steady:free"
+    assert calls == [["thinker:free", "steady:free"], ["steady:free"]]
+
+    only = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={
+        "choices": [{"finish_reason": "length", "message": {"content": ""}}]})))
+    with pytest.raises(LLMError, match="cut off"):
+        complete_json("openrouter", "a:free,b:free", "s", "p", {"type": "object"}, api_key="k", client=only)
 
 
 @pytest.mark.parametrize("status,body,expected", [

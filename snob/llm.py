@@ -177,13 +177,27 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_TIMEOUT = 90.0
 
 
+class _CutOff(LLMError):
+    pass
+
+
 def _openrouter(system: str, prompt: str, schema: dict, *, models: str, api_key: str | None, client, meta: dict) -> str:
     """OpenRouter's OpenAI-compatible chat API. The comma-separated chain goes in `models`, so OpenRouter
-    itself falls back to the next model when one is down or rate limited."""
+    itself falls back to the next model when one errors. A cut-off answer isn't an error to OpenRouter,
+    so in that case we retry from the next model in the chain ourselves."""
     if not api_key:
         raise LLMError("OPENROUTER_API_KEY is not set")
     chain = [m.strip() for m in models.split(",") if m.strip()]
     client = client or httpx.Client(timeout=OPENROUTER_TIMEOUT)
+    for start in range(len(chain)):
+        try:
+            return _openrouter_once(system, prompt, schema, chain[start:], api_key=api_key, client=client, meta=meta)
+        except _CutOff as e:
+            log.warning("OpenRouter: %s", e)
+    raise LLMError("Every model's answer was cut off (reasoning models can use up their output budget).")
+
+
+def _openrouter_once(system: str, prompt: str, schema: dict, chain: list[str], *, api_key: str, client, meta: dict) -> str:
     # The schema is also spelled out in the instructions, for models without strict structured outputs.
     system = f"{system}\n\nReply with only a JSON object matching this JSON Schema:\n{json.dumps(schema)}"
     try:
@@ -199,7 +213,9 @@ def _openrouter(system: str, prompt: str, schema: dict, *, models: str, api_key:
                     "json_schema": {"name": "answer", "strict": True, "schema": schema},
                 },
                 "temperature": 0.4,
-                "max_tokens": 8000,
+                # Reasoning tokens count against max_tokens: keep the thinking short, leave room for the answer.
+                "reasoning": {"effort": "low"},
+                "max_tokens": 16000,
             },
         )
     except httpx.TimeoutException:
@@ -228,7 +244,7 @@ def _openrouter(system: str, prompt: str, schema: dict, *, models: str, api_key:
         raise LLMError("OpenRouter returned no answer.")
     choice = choices[0]
     if choice.get("finish_reason") == "length":
-        raise LLMError("The model's answer was cut off.")
+        raise _CutOff(f"{data.get('model') or chain[0]}'s answer was cut off")
     meta["model"] = data.get("model") or chain[0]
     return (choice.get("message") or {}).get("content") or ""
 
