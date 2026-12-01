@@ -7,11 +7,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY pyproject.toml README.md ./
+# Dependencies first, in their own layer: code changes then rebuild in seconds instead of
+# reinstalling torch. CPU-only torch (for the nightly embedding job): on the Pi (ARM64) PyPI's torch
+# is CPU-only anyway; the extra index keeps an x86 build from pulling the multi-GB CUDA version.
+COPY pyproject.toml ./
+RUN python -c "import tomllib; p = tomllib.load(open('pyproject.toml', 'rb'))['project']; \
+print('\n'.join(p['dependencies'] + p['optional-dependencies']['embed']))" > /tmp/requirements.txt \
+    && pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu -r /tmp/requirements.txt
+
+COPY README.md ./
 COPY snob ./snob
-# CPU-only torch (for the nightly embedding job). On the Pi (ARM64) PyPI's torch is CPU-only anyway;
-# the extra index keeps an x86 build from pulling the multi-GB CUDA version.
-RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu '.[embed]'
+RUN pip install --no-cache-dir --no-deps .
 
 EXPOSE 8000
 
