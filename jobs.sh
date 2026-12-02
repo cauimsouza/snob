@@ -2,7 +2,8 @@
 # Scheduled jobs for the snob container, each reporting to healthchecks.io so you're emailed when
 # one fails or stops running. Ping URLs come from backup.env (see backup.env.example). Run from cron.
 #
-#   ./jobs.sh nightly   Refresh the candidate pool, fetch details, embed new films, regenerate if needed
+#   ./jobs.sh weekly    Refresh the candidate pool and film details from TMDB, embed, regenerate
+#   ./jobs.sh nightly   Embed new films, fetch recommendations for new favourites, regenerate if needed
 #   ./jobs.sh sync      Pull new Letterboxd diary entries (only if you still log on Letterboxd)
 #   ./jobs.sh uptime    Check that the web app answers
 
@@ -42,8 +43,9 @@ run() { # $1: job name, $2: ping URL, rest: command
 }
 
 case "${1:-}" in
+    weekly) run weekly "${HEALTHCHECK_URL_WEEKLY:-}" docker exec "$CONTAINER" snob weekly ;;
     nightly) run nightly "${HEALTHCHECK_URL_NIGHTLY:-}" docker exec "$CONTAINER" snob nightly ;;
     sync) run sync "${HEALTHCHECK_URL_SYNC:-}" docker exec "$CONTAINER" sh -c 'snob sync-rss && snob recommend --if-stale' ;;
     uptime) run uptime "${HEALTHCHECK_URL_APP:-}" curl -fsS -m 10 -o /dev/null "http://127.0.0.1:$PORT/healthz" ;;
-    *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1 ;;
+    *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1 ;;
 esac

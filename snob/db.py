@@ -77,10 +77,12 @@ CREATE TABLE IF NOT EXISTS feedback (
 CREATE INDEX IF NOT EXISTS feedback_tmdb ON feedback(tmdb_id);
 
 -- Candidate pool membership; seed_id is the rated film whose /recommendations produced it.
+-- last_seen: when the film last appeared in that list (rows not seen for a while are pruned).
 CREATE TABLE IF NOT EXISTS candidates (
     tmdb_id   INTEGER NOT NULL,
     source    TEXT NOT NULL,          -- top_rated | popular | tmdb_rec
     seed_id   INTEGER NOT NULL DEFAULT 0,
+    last_seen TEXT DEFAULT (datetime('now')),
     PRIMARY KEY (tmdb_id, source, seed_id)
 );
 
@@ -99,7 +101,8 @@ CREATE TABLE IF NOT EXISTS ask_cache (
 CREATE TABLE IF NOT EXISTS tmdb_cache (
     key         TEXT PRIMARY KEY,
     payload     TEXT NOT NULL,
-    fetched_at  REAL NOT NULL
+    fetched_at  REAL NOT NULL,
+    expires_at  REAL
 );
 
 CREATE TABLE IF NOT EXISTS meta (
@@ -145,6 +148,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(movies)")}
     if "countries" not in cols:
         conn.execute("ALTER TABLE movies ADD COLUMN countries TEXT")
+    if "last_seen" not in {r[1] for r in conn.execute("PRAGMA table_info(candidates)")}:
+        # ALTER TABLE can't use a datetime('now') default: start existing rows from today instead.
+        conn.execute("ALTER TABLE candidates ADD COLUMN last_seen TEXT")
+        conn.execute("UPDATE candidates SET last_seen = datetime('now')")
+    if "expires_at" not in {r[1] for r in conn.execute("PRAGMA table_info(tmdb_cache)")}:
+        conn.execute("ALTER TABLE tmdb_cache ADD COLUMN expires_at REAL")  # NULL: fetched_at + ttl applies
 
 
 def data_version(conn: sqlite3.Connection) -> int:

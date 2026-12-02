@@ -124,16 +124,35 @@ def cmd_evaluate(conn, settings, args):
     print(result.report())
 
 
-def cmd_nightly(conn, settings, args):
-    """Refresh the pool (incl. recommendations for newly liked films), enrich, embed, regenerate if stale."""
+def cmd_weekly(conn, settings, args):
+    """The TMDB-heavy job: refresh and prune the pool, fetch new and outdated details, embed, regenerate."""
     from .enrich import build_candidate_pool, enrich
 
     cmd_backup(conn, settings, argparse.Namespace(dir=Path("data/backups"), keep=14))
     tmdb = _tmdb(conn, settings)
-    build_candidate_pool(conn, tmdb, top_rated_pages=args.top_rated_pages, popular_pages=args.popular_pages)
+    counts = build_candidate_pool(conn, tmdb, top_rated_pages=args.top_rated_pages, popular_pages=args.popular_pages)
+    print(f"Pool: added {counts}.")
     print(f"Enriched {enrich(conn, tmdb)} films.")
     cmd_embed(conn, settings, argparse.Namespace(reembed=False))
+    # Always regenerate: the pool changed even if your ratings didn't.
+    cmd_recommend(conn, settings, argparse.Namespace(if_stale=False, no_llm=False))
+    print(f"{tmdb.requests_made} TMDB requests.")
+
+
+def cmd_nightly(conn, settings, args):
+    """Light job: TMDB recommendations for new favourites, details for films that have none, embed,
+    regenerate only if ratings or feedback changed. On a night with nothing new, it makes no TMDB requests."""
+    from .enrich import add_recommendations, enrich, new_favourites
+
+    cmd_backup(conn, settings, argparse.Namespace(dir=Path("data/backups"), keep=14))
+    tmdb = _tmdb(conn, settings)
+    seeds = new_favourites(conn)
+    if seeds:
+        print(f"Added {add_recommendations(conn, tmdb, seeds)} TMDB recommendations for {len(seeds)} new favourites.")
+    print(f"Enriched {enrich(conn, tmdb, max_refresh=0)} films.")
+    cmd_embed(conn, settings, argparse.Namespace(reembed=False))
     cmd_recommend(conn, settings, argparse.Namespace(if_stale=True, no_llm=False))
+    print(f"{tmdb.requests_made} TMDB requests.")
 
 
 def cmd_unmatched(conn, settings, args):
@@ -190,7 +209,7 @@ def cmd_export(conn, settings, args):
 
 def cmd_export_diary(conn, settings, args):
     """Your diary (ratings, watched dates, watchlist, dismissals) as a small pasteable text block.
-    Everything else (pool, details, embeddings) can be rebuilt with `snob nightly`."""
+    Everything else (pool, details, embeddings) can be rebuilt with `snob weekly`."""
     import base64
     import gzip
     import json
@@ -246,7 +265,7 @@ def cmd_import_diary(conn, settings, args):
     print(f"Imported {len(diary['ratings'])} films and {added_feedback} watchlist/feedback entries.")
     if missing:
         print(f"{missing} films couldn't be fetched from TMDB; the nightly job will retry them.")
-    print("Next: ./jobs.sh nightly   (builds the candidate pool and embeddings; takes a while the first time)")
+    print("Next: ./jobs.sh weekly   (builds the candidate pool and embeddings; takes a while the first time)")
 
 
 def cmd_ask(conn, settings, args):
@@ -303,7 +322,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     def pool_args(s):
         s.add_argument("--top-rated-pages", type=int, default=250)
-        s.add_argument("--popular-pages", type=int, default=50)
+        s.add_argument("--popular-pages", type=int, default=10)
 
     s = sub.add_parser("build-pool", help="fetch the candidate pool from TMDB")
     pool_args(s)
@@ -330,11 +349,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--weights", help='JSON overrides, e.g. \'{"director": 0.5}\'')
     s.set_defaults(func=cmd_evaluate)
 
-    s = sub.add_parser("nightly", help="build-pool + enrich + embed + recommend --if-stale")
+    s = sub.add_parser("weekly", help="build-pool + enrich + embed + recommend (the TMDB-heavy job)")
     pool_args(s)
+    s.set_defaults(func=cmd_weekly)
+
+    s = sub.add_parser("nightly", help="recommendations for new favourites + embed + recommend --if-stale")
     s.set_defaults(func=cmd_nightly)
 
-    s = sub.add_parser("backup", help="dated database backup with rotation (also run by `nightly`)")
+    s = sub.add_parser("backup", help="dated database backup with rotation (also run by `nightly` and `weekly`)")
     s.add_argument("--dir", type=Path, default=Path("data/backups"))
     s.add_argument("--keep", type=int, default=14)
     s.set_defaults(func=cmd_backup)

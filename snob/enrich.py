@@ -108,11 +108,12 @@ def ensure_movie(conn: sqlite3.Connection, tmdb: TMDB | None, tmdb_id: int) -> b
 
 
 # How often film details are re-fetched. Recent and upcoming films are still being filled in on TMDB
-# (summaries, posters, cast) and their ratings move; older films barely change.
-RECENT_YEARS = 2          # released this year or in the previous two
-RECENT_REFRESH_DAYS = 30
-OLD_REFRESH_DAYS = 365
-MAX_REFRESH_PER_RUN = 500  # spreads the yearly refreshes out instead of all on one night
+# (summaries, cast, keywords); older films barely change. Votes, popularity and posters don't need a
+# refresh: upsert_basic() updates them whenever the film shows up in a list the pool is built from.
+RECENT_YEARS = 2            # released this year or in the previous two
+RECENT_REFRESH_DAYS = 90
+OLD_REFRESH_DAYS = 3 * 365
+MAX_REFRESH_PER_RUN = 500   # spreads the refreshes out instead of all in one run
 
 
 def films_to_enrich(conn: sqlite3.Connection, *, today: date | None = None,
@@ -137,11 +138,12 @@ def films_to_enrich(conn: sqlite3.Connection, *, today: date | None = None,
     return missing + due
 
 
-def enrich(conn: sqlite3.Connection, tmdb: TMDB, ids: Iterable[int] | None = None) -> int:
+def enrich(conn: sqlite3.Connection, tmdb: TMDB, ids: Iterable[int] | None = None, *,
+           max_refresh: int = MAX_REFRESH_PER_RUN) -> int:
     """Fetch full details (credits, keywords, countries) for the given ids, or for the films
-    films_to_enrich() picks: everything without details, and films due for a refresh."""
+    films_to_enrich() picks: everything without details, and up to `max_refresh` films due for a refresh."""
     if ids is None:
-        ids = films_to_enrich(conn)
+        ids = films_to_enrich(conn, max_refresh=max_refresh)
     ids = list(ids)
     done = 0
     for i, tmdb_id in enumerate(ids, 1):
@@ -157,57 +159,111 @@ def enrich(conn: sqlite3.Connection, tmdb: TMDB, ids: Iterable[int] | None = Non
     return done
 
 
+# A candidate that hasn't appeared in any list for this long is dropped from the pool, so films that
+# were popular once don't stay (and keep being refreshed) for good. Favourites' TMDB recommendations
+# are re-read from the cache on every weekly run, so they stay as long as the film is a favourite.
+CANDIDATE_MAX_AGE_DAYS = 60
+
+
+class _Pool:
+    """Adds list results to `movies` and `candidates`, counting new pool entries per source."""
+
+    def __init__(self, conn: sqlite3.Connection, tmdb: TMDB):
+        self.conn = conn
+        self.genre_names = tmdb.genres()
+        self.counts = {"top_rated": 0, "popular": 0, "tmdb_rec": 0}
+
+    def add(self, results: list[dict], source: str, seed: int = 0) -> None:
+        for r in results:
+            if r.get("adult"):
+                continue
+            upsert_basic(self.conn, r, self.genre_names)
+            key = (r["id"], source, seed)
+            cur = self.conn.execute("INSERT OR IGNORE INTO candidates(tmdb_id, source, seed_id) VALUES (?, ?, ?)", key)
+            if cur.rowcount:
+                self.counts[source] += 1
+            else:
+                self.conn.execute(
+                    "UPDATE candidates SET last_seen=datetime('now') WHERE tmdb_id=? AND source=? AND seed_id=?", key
+                )
+
+
+def _fetch_pages(fetch, pages: int, label: str):
+    """Yield each page's results until `pages`, the last page, or an error."""
+    for page in range(1, pages + 1):
+        try:
+            data = fetch(page)
+        except TMDBError as e:
+            log.warning("%s page %d: %s", label, page, e)
+            return
+        yield data.get("results", [])
+        if page >= data.get("total_pages", 0):
+            return
+
+
+def _add_recommendations(pool: _Pool, tmdb: TMDB, seeds: list[int], rec_pages: int) -> None:
+    for i, seed in enumerate(seeds, 1):
+        for results in _fetch_pages(lambda p: tmdb.recommendations(seed, p), rec_pages, f"recommendations for {seed}"):
+            pool.add(results, "tmdb_rec", seed)
+        if i % 50 == 0:
+            pool.conn.commit()
+            log.info("recommendations: %d/%d seeds", i, len(seeds))
+    pool.conn.commit()
+
+
+def favourites(conn: sqlite3.Connection, like_threshold: float = 4.0) -> list[int]:
+    return [r[0] for r in conn.execute("SELECT tmdb_id FROM ratings WHERE rating >= ?", (like_threshold,))]
+
+
+def new_favourites(conn: sqlite3.Connection, like_threshold: float = 4.0) -> list[int]:
+    """Favourites whose TMDB recommendations aren't in the pool yet (e.g. rated since the last weekly run)."""
+    return [r[0] for r in conn.execute(
+        """SELECT tmdb_id FROM ratings r WHERE rating >= ?
+           AND NOT EXISTS (SELECT 1 FROM candidates c WHERE c.source='tmdb_rec' AND c.seed_id=r.tmdb_id)""",
+        (like_threshold,),
+    )]
+
+
+def add_recommendations(conn: sqlite3.Connection, tmdb: TMDB, seeds: list[int], *, rec_pages: int = 2) -> int:
+    """Add TMDB's recommendations for the given films to the pool. Returns how many entries were new."""
+    if not seeds:
+        return 0
+    pool = _Pool(conn, tmdb)
+    _add_recommendations(pool, tmdb, seeds, rec_pages)
+    return pool.counts["tmdb_rec"]
+
+
+def prune_candidates(conn: sqlite3.Connection, max_age_days: int = CANDIDATE_MAX_AGE_DAYS) -> int:
+    """Drop pool entries no list has returned for `max_age_days`. Their `movies` rows stay (your ratings,
+    watchlist and dismissals keep theirs refreshed), but they're no longer scored or refreshed as candidates."""
+    cur = conn.execute("DELETE FROM candidates WHERE last_seen < datetime('now', ?)", (f"-{max_age_days} days",))
+    conn.commit()
+    return cur.rowcount
+
+
 def build_candidate_pool(
     conn: sqlite3.Connection,
     tmdb: TMDB,
     *,
     top_rated_pages: int = 250,
-    popular_pages: int = 50,
+    popular_pages: int = 10,
     rec_pages: int = 2,
     like_threshold: float = 4.0,
+    prune: bool = True,
 ) -> dict[str, int]:
-    """Top-rated + popular lists, plus /recommendations for every film rated >= like_threshold.
+    """Top-rated + popular lists, plus /recommendations for every film rated >= like_threshold, then
+    drop pool entries that haven't appeared in any of them for CANDIDATE_MAX_AGE_DAYS.
 
-    TMDB list pages hold 20 films, so the defaults give roughly 5k + 1k + (recs of favourites).
+    TMDB list pages hold 20 films, so the defaults give roughly 5k + 200 + (recs of favourites).
+    Most pages come from the cache (see the ttls in tmdb.py): only expired ones cost a request.
     """
-    genre_names = tmdb.genres()
-    counts = {"top_rated": 0, "popular": 0, "tmdb_rec": 0}
-
-    def add(results: list[dict], source: str, seed: int = 0) -> None:
-        for r in results:
-            if r.get("adult"):
-                continue
-            upsert_basic(conn, r, genre_names)
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO candidates(tmdb_id, source, seed_id) VALUES (?, ?, ?)", (r["id"], source, seed)
-            )
-            counts[source] += cur.rowcount
-
+    pool = _Pool(conn, tmdb)
     for source, fetch, pages in (("top_rated", tmdb.top_rated, top_rated_pages), ("popular", tmdb.popular, popular_pages)):
-        for page in range(1, pages + 1):
-            try:
-                data = fetch(page)
-            except TMDBError as e:
-                log.warning("%s page %d: %s", source, page, e)
-                break
-            add(data.get("results", []), source)
-            if page >= data.get("total_pages", 0):
-                break
+        for results in _fetch_pages(fetch, pages, source):
+            pool.add(results, source)
         conn.commit()
-
-    liked = [r[0] for r in conn.execute("SELECT tmdb_id FROM ratings WHERE rating >= ?", (like_threshold,))]
-    for i, seed in enumerate(liked, 1):
-        for page in range(1, rec_pages + 1):
-            try:
-                data = tmdb.recommendations(seed, page)
-            except TMDBError as e:
-                log.warning("recommendations for %s: %s", seed, e)
-                break
-            add(data.get("results", []), "tmdb_rec", seed)
-            if page >= data.get("total_pages", 0):
-                break
-        if i % 50 == 0:
-            conn.commit()
-            log.info("recommendations: %d/%d seeds", i, len(liked))
-    conn.commit()
+    _add_recommendations(pool, tmdb, favourites(conn, like_threshold), rec_pages)
+    counts = dict(pool.counts)
+    if prune:
+        counts["pruned"] = prune_candidates(conn)
     return counts

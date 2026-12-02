@@ -173,7 +173,7 @@ Then, on the Pi:
 
 ```bash
 rm diary.txt
-./jobs.sh nightly          # first build of the pool and embeddings: 20–30 minutes
+./jobs.sh weekly           # first build of the pool and embeddings: 20–30 minutes
 ```
 
 **The whole database (if you can copy files to the Pi).** This keeps the embeddings computed in the codespace:
@@ -227,8 +227,10 @@ user's home. Cron needs absolute paths, so replace `/home/pi` with your home fol
 ```
 # Backup after the workout planner's (03:30), so the two never lock the shared repository at once
 45 3 * * *   /home/pi/snob/backup.sh        >> /home/pi/snob-backup.log 2>&1
-# Nightly: refresh the candidate pool, fetch new and outdated film details, embed new films
-0 4 * * *    /home/pi/snob/jobs.sh nightly  >> /home/pi/snob-jobs.log 2>&1
+# Fridays: refresh the candidate pool and film details from TMDB, so "For you" is fresh for the weekend
+0 4 * * 5    /home/pi/snob/jobs.sh weekly   >> /home/pi/snob-jobs.log 2>&1
+# Other nights: embed new films, fetch TMDB recommendations for new favourites, rebuild "For you" if you rated something
+0 4 * * 0-4,6 /home/pi/snob/jobs.sh nightly >> /home/pi/snob-jobs.log 2>&1
 # Uptime check
 */5 * * * *  /home/pi/snob/jobs.sh uptime   >> /home/pi/snob-jobs.log 2>&1
 # Only if you still log films on Letterboxd: pull the diary RSS every 3 hours
@@ -244,10 +246,15 @@ put its ping URL in `backup.env`. All of them are optional; an empty URL is skip
 |---|---|---|
 | `HEALTHCHECK_URL` | 1 day | the backup fails or doesn't run (the one that matters most) |
 | `HEALTHCHECK_URL_APP` | 5 minutes, grace 10 | the app, the container or the whole Pi stops answering |
-| `HEALTHCHECK_URL_NIGHTLY` | 1 day | the nightly job fails (recommendations would slowly go stale) |
+| `HEALTHCHECK_URL_WEEKLY` | 7 days | the weekly job fails (the candidate pool and film details would go stale) |
+| `HEALTHCHECK_URL_NIGHTLY` | 2 days | the nightly job fails (it doesn't run on Fridays, hence 2 days) |
 | `HEALTHCHECK_URL_SYNC` | 3 hours | the Letterboxd sync fails (only if you use it) |
 
-The nightly job also keeps 14 dated copies inside the volume (`/app/data/backups/`), as a quick undo.
+The nightly and weekly jobs also keep 14 dated copies inside the volume (`/app/data/backups/`), as a quick undo.
+
+To refresh from TMDB on a different day, change the `5` in the weekly line and the `0-4,6` in the
+nightly line to match. The cache lifetimes are set just under a whole number of weeks (see
+[docs/architecture.md](docs/architecture.md#tmdb-data-and-caching)), so any day works as long as it's once a week.
 
 ### Checking that backups work
 
@@ -277,7 +284,8 @@ Run them with `snob <command>` in the codespace, or `docker exec snob snob <comm
 |---|---|
 | `ask "…" [--fresh]` | recommendations for a prompt, with timings (`--fresh` skips the 24-hour cache) |
 | `recommend [--if-stale] [--no-llm]` | rebuild "For you" and print it |
-| `nightly` | local backup, then `build-pool`, `enrich`, `embed`, and `recommend --if-stale` |
+| `weekly` | local backup, then `build-pool`, `enrich`, `embed`, and `recommend` (the only job that makes bulk TMDB requests) |
+| `nightly` | local backup, TMDB recommendations for new favourites, details for films without any, `embed`, and `recommend --if-stale` |
 | `build-pool` | fetch the candidate pool from TMDB |
 | `enrich` | fetch details for films that lack them, and refresh those that are due |
 | `embed [--reembed]` | compute plot embeddings for films without one |

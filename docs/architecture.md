@@ -25,7 +25,7 @@ way they are, and where to look. For using and deploying the app, see the [READM
 | `snob/cli.py` | the `snob` command |
 | `Dockerfile`, `start_docker.sh`, `backup.sh`, `jobs.sh` | deployment (see the README) |
 
-The web process never imports torch. Only `snob embed` (run by the nightly job) loads the
+The web process never imports torch. Only `snob embed` (run by the scheduled jobs) loads the
 embedding model, so the web service stays small on the Pi.
 
 ## Data model
@@ -137,19 +137,41 @@ message, which the pages display. API keys go in headers, never in URLs.
 429 and 5xx responses. It's safe to share between threads: the rate limit and the SQLite cache
 are behind a lock, while the requests themselves run concurrently.
 
-| data | kept in | for |
+TMDB requests come almost entirely from the weekly job (`snob weekly`, Friday mornings in the
+suggested crontab). The nightly job only fetches what something new needs: details for films that
+have none, and TMDB's recommendations for a film you've just rated 4★ or higher. On a night when
+nothing changed, it makes no TMDB requests.
+
+| data | kept in | refreshed |
 |---|---|---|
-| film details | `movies` | 30 days for films from the last 2 years or not yet released (they're still being filled in on TMDB), 365 days for older films |
-| title and keyword searches, "recommended alongside" lists | `tmdb_cache` | 30 days |
-| top-rated list | `tmdb_cache` | 30 days |
+| film details | `movies` | every 90 days for films from the last 2 years or not yet released (they're still being filled in on TMDB), every 3 years for older films. Votes, popularity and posters update for free whenever a film appears in a list page. |
+| popular list (10 pages) | `tmdb_cache` | 6 days: every weekly run |
+| top-rated list (250 pages) | `tmdb_cache` | 85 days: about quarterly |
+| "recommended alongside" lists | `tmdb_cache` | when a film first becomes a favourite, then every 180 days |
+| title and keyword searches | `tmdb_cache` | 30 days |
 | discover results | `tmdb_cache` | 7 days |
-| popular list, streaming providers | `tmdb_cache` | 1 day |
+| streaming providers | `tmdb_cache` | 7 days |
 | genre list | `tmdb_cache` | 365 days |
 
-The nightly `enrich` fetches everything that has no details yet, plus up to 500 films that are due
-for a refresh, longest-waiting first. That spreads the yearly refreshes out instead of putting them
-all on one night. With about 6,000 films, that's around 30 detail requests on a typical night.
-When a film's overview changes, its embedding is dropped and recomputed by the next `embed`.
+**Lifetimes and the weekly job.** The list lifetimes are just under a whole number of weeks. With a
+7-day lifetime, a page fetched last Friday at 04:00:30 would still be valid this Friday at 04:00:00
+and would wait another week.
+
+**Jitter.** Each `tmdb_cache` entry stores an `expires_at` of 80–100% of its lifetime, chosen when
+it's stored. Pages fetched in the same run therefore expire over several weeks rather than all
+together, e.g. the 250 top-rated pages spread over about three Fridays. The jitter only ever
+shortens a lifetime, so a 6-day entry still expires before the next weekly run. The lifetime passed
+in code also caps `expires_at`, so lowering one takes effect straight away.
+
+**Pruning.** Each `candidates` row has a `last_seen` date, updated whenever a list (from TMDB or
+the cache) returns that film. Rows not seen for 60 days are deleted at the end of `build-pool`, so
+films that were popular once don't stay in the pool, and keep being refreshed, for good.
+Favourites' recommendations are re-read from the cache every week, so they stay as long as the
+film is a favourite. Rated, watchlisted and dismissed films keep their details either way.
+
+`enrich` fetches everything that has no details yet, plus up to 500 films that are due for a
+refresh, longest-waiting first. When a film's overview changes, its embedding is dropped and
+recomputed by the next `embed`.
 
 ## Evaluation
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import sqlite3
 import threading
 import time
@@ -18,6 +19,10 @@ log = logging.getLogger(__name__)
 
 BASE_URL = "https://api.themoviedb.org/3"
 DAY = 86400
+# Each cached response expires after 80-100% of its ttl, chosen when it's stored, so pages fetched on
+# the same night don't all expire on the same night. The jitter only ever shortens the ttl: a 6-day
+# entry still expires before the next weekly run.
+TTL_JITTER = 0.2
 
 
 class TMDBError(RuntimeError):
@@ -62,22 +67,27 @@ class TMDB:
             time.sleep(slot - now)
 
     def get(self, path: str, params: dict | None = None, *, ttl: float | None = None) -> dict:
-        """GET a TMDB endpoint. With `ttl` (seconds), responses are cached in SQLite."""
+        """GET a TMDB endpoint. With `ttl` (seconds), responses are cached in SQLite (see TTL_JITTER)."""
         params = {k: v for k, v in (params or {}).items() if v is not None}
         key = path + "?" + "&".join(f"{k}={params[k]}" for k in sorted(params))
         if ttl is not None and self.conn is not None:
             with self._lock:
-                row = self.conn.execute("SELECT payload, fetched_at FROM tmdb_cache WHERE key=?", (key,)).fetchone()
-            if row and time.time() - row["fetched_at"] < ttl:
+                row = self.conn.execute(
+                    "SELECT payload, fetched_at, expires_at FROM tmdb_cache WHERE key=?", (key,)
+                ).fetchone()
+            # The ttl passed now still caps the stored expiry, so shortening a ttl in code takes effect.
+            if row and time.time() < min(row["fetched_at"] + ttl, row["expires_at"] or float("inf")):
                 return json.loads(row["payload"])
 
         data = self._request(path, params)
 
         if ttl is not None and self.conn is not None:
+            now = time.time()
+            expires_at = now + ttl * random.uniform(1 - TTL_JITTER, 1)
             with self._lock:
                 self.conn.execute(
-                    "INSERT OR REPLACE INTO tmdb_cache(key, payload, fetched_at) VALUES (?, ?, ?)",
-                    (key, json.dumps(data), time.time()),
+                    "INSERT OR REPLACE INTO tmdb_cache(key, payload, fetched_at, expires_at) VALUES (?, ?, ?, ?)",
+                    (key, json.dumps(data), now, expires_at),
                 )
                 self.conn.commit()
         return data
@@ -121,13 +131,16 @@ class TMDB:
         return self.get(f"/movie/{tmdb_id}", {"append_to_response": "credits,keywords"})
 
     def recommendations(self, tmdb_id: int, page: int = 1) -> dict:
-        return self.get(f"/movie/{tmdb_id}/recommendations", {"page": page}, ttl=30 * DAY)
+        # Fetched once when a film becomes a favourite, then refreshed about twice a year.
+        return self.get(f"/movie/{tmdb_id}/recommendations", {"page": page}, ttl=180 * DAY)
 
+    # The list ttls assume the weekly job: just under a whole number of weeks, so an entry fetched last
+    # Friday has expired by this Friday's run.
     def top_rated(self, page: int = 1) -> dict:
-        return self.get("/movie/top_rated", {"page": page}, ttl=30 * DAY)  # moves slowly
+        return self.get("/movie/top_rated", {"page": page}, ttl=85 * DAY)  # moves slowly: about quarterly
 
     def popular(self, page: int = 1) -> dict:
-        return self.get("/movie/popular", {"page": page}, ttl=DAY)
+        return self.get("/movie/popular", {"page": page}, ttl=6 * DAY)  # every weekly run
 
     def search_keyword(self, query: str) -> list[dict]:
         return self.get("/search/keyword", {"query": query}, ttl=30 * DAY).get("results", [])
@@ -140,7 +153,7 @@ class TMDB:
         return {g["id"]: g["name"] for g in data.get("genres", [])}
 
     def watch_providers(self, tmdb_id: int, region: str) -> dict:
-        data = self.get(f"/movie/{tmdb_id}/watch/providers", ttl=DAY)
+        data = self.get(f"/movie/{tmdb_id}/watch/providers", ttl=7 * DAY)
         return data.get("results", {}).get(region, {})
 
 
